@@ -13,7 +13,7 @@ use fs::Fs;
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
     KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PinchEvent, Pixels, Point, Render, ScrollWheelEvent, SharedString, Size, Subscription, Task,
+    PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Subscription, Task,
     WeakEntity, Window, canvas, div, point, px, rems, size,
 };
 use settings::Settings as _;
@@ -159,7 +159,7 @@ pub fn node_color(ix: Option<u8>, cx: &App) -> Option<Hsla> {
 /// Bubble in ordine inverso di paint: il contenuto del nodo lo riceve prima,
 /// poi il wrapper lo ferma, cosi' non arriva al pan del canvas. Con cmd passa:
 /// e' lo zoom del canvas.
-pub(crate) fn node_scroll_guard(e: &ScrollWheelEvent, cx: &mut App) {
+pub(crate) fn node_scroll_guard(e: &ScrollEvent, cx: &mut App) {
     if !e.modifiers.platform {
         cx.stop_propagation();
     }
@@ -1862,7 +1862,7 @@ impl CanvasView {
 
     /// Scroll in fase Bubble: cmd+scroll zooma. Il pan si decide prima, in cattura
     /// (`scroll_route`); qui arriva solo lo scroll che nessun nodo ha tenuto.
-    fn on_scroll(&mut self, e: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         if e.modifiers.platform {
             let delta = e.delta.pixel_delta(window.line_height());
             if let Some(factor) = viewport::scroll_zoom_factor(f32::from(delta.y)) {
@@ -2868,7 +2868,7 @@ impl CanvasView {
                 // scroll arriva al pan del canvas. Gli altri nodi tengono lo scroll che
                 // `scroll_route` lascia loro (nodo con il focus, fuori da un pan agganciato)
                 .when(frame.kind != NodeKind::Kanban, |d| {
-                    d.on_scroll_wheel(|e, _, cx| node_scroll_guard(e, cx))
+                    d.on_scroll(|e, _, cx| node_scroll_guard(e, cx))
                 })
                 // chat agganciata: cmd-shift-destra/sinistra la spostano di colonna anche
                 // con il focus nel suo terminale
@@ -2932,7 +2932,7 @@ impl CanvasView {
             .capture_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 this.on_body_mouse_down(NodeId(id), e, cx);
             }))
-            .on_scroll_wheel(|e, _, cx| node_scroll_guard(e, cx))
+            .on_scroll(|e, _, cx| node_scroll_guard(e, cx))
             .child(
                 WithRemSize::new(window.rem_size() * zoom).child(
                     div()
@@ -3782,7 +3782,7 @@ impl Render for CanvasView {
             .overflow_hidden()
             .bg(cx.theme().colors().editor_background)
             .when(matches!(self.drag, Some(DragState::Move { .. })), |d| d.cursor_grabbing())
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .capture_pinch(cx.listener(Self::on_pinch))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
@@ -3985,7 +3985,7 @@ mod tests {
     use crate::test_support::{RecordingContent, init_test};
     use superzed_sources::test_support::{FakeRunner, github_connections, github_runner};
     use gpui::{
-        KeyBinding, Modifiers, MouseButton, PinchEvent, ScrollDelta, ScrollWheelEvent,
+        KeyBinding, Modifiers, MouseButton, PinchEvent, ScrollDelta, ScrollEvent,
         TestAppContext, TouchPhase, VisualTestContext, WeakEntity, point, px, size,
     };
 
@@ -4028,12 +4028,13 @@ mod tests {
         });
     }
 
-    fn scroll(x: f32, y: f32, dy: f32, cmd: bool) -> ScrollWheelEvent {
-        ScrollWheelEvent {
+    fn scroll(x: f32, y: f32, dy: f32, cmd: bool) -> ScrollEvent {
+        ScrollEvent {
             position: point(px(x), px(y)),
             delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
             modifiers: Modifiers { platform: cmd, ..Default::default() },
             touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         }
     }
 
@@ -9041,6 +9042,9 @@ mod tests {
             assert!(c.has_pending_save());
         });
         let app: &mut TestAppContext = cx;
+        // nei test `shutdown` aspetta gli handler per un numero casuale di tick: qui
+        // conta che la scrittura parta e finisca, non il limite di tempo
+        app.executor().set_block_on_ticks(usize::MAX..=usize::MAX);
         app.update(|cx| cx.shutdown());
         assert_eq!(saved(&fs).await.nodes.len(), 1);
     }

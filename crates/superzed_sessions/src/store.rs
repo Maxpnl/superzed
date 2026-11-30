@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn interrupt_keys() {
-        let k = |s: &str| gpui::Keystroke::parse(s).unwrap();
+        let k = |s: &'static str| gpui::Keystroke::parse(s).unwrap();
         assert!(is_interrupt_key(&k("escape")));
         assert!(is_interrupt_key(&k("ctrl-c")));
         assert!(!is_interrupt_key(&k("shift-escape")));

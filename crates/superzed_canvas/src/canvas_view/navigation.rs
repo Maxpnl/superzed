@@ -882,11 +882,12 @@ pub(super) mod tests {
         redraw(cx);
         start_pending_nav_pan(&canvas, cx);
         canvas.update_in(cx, |c, window, cx| {
-            let e = ScrollWheelEvent {
+            let e = ScrollEvent {
                 position: point(px(5.), px(5.)),
                 delta: ScrollDelta::Pixels(point(px(5.), px(5.))),
                 modifiers: Modifiers::default(),
                 touch_phase: TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
             };
             c.pan_by_scroll(&e, window, cx);
         });

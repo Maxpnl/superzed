@@ -10790,7 +10790,7 @@ mod tests {
     }
 
     // superzed: risoluzione dei tasti con il keymap di default vero
-    fn superzed_resolve(cx: &mut TestAppContext, keystroke: &str, stack: &[&str]) -> Option<String> {
+    fn superzed_resolve(cx: &mut TestAppContext, keystroke: &'static str, stack: &[&str]) -> Option<String> {
         cx.update(|cx| {
             let stack: Vec<gpui::KeyContext> =
                 stack.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect();

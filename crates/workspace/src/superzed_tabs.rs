@@ -89,7 +89,7 @@ pub fn project_tabs(mw: &MultiWorkspace, cx: &App) -> Vec<ProjectTab> {
                 Some(active.clone())
             } else {
                 mw.last_active_workspace_for_group(&key, cx)
-                    .or_else(|| mw.workspaces_for_project_group(&key, cx).into_iter().next())
+                    .or_else(|| mw.workspaces_for_project_group(&key, cx).next().cloned())
             };
             tab_for(Some(key), workspace, &active, cx)
         })
@@ -574,7 +574,7 @@ pub async fn open_restored_tabs(
             .into_iter()
             .filter(|key| {
                 mw.last_active_workspace_for_group(key, cx).is_none()
-                    && mw.workspaces_for_project_group(key, cx).is_empty()
+                    && mw.workspaces_for_project_group(key, cx).next().is_none()
             })
             .collect::<Vec<_>>()
     }) else {

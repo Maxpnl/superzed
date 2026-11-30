@@ -49,7 +49,7 @@ impl PanLatch {
 /// Registra (nel paint del canvas) il listener di scroll in fase di cattura. `hitbox`:
 /// quella del canvas, cosi' un modale sopra il canvas tiene il suo scroll.
 pub(super) fn register_scroll_capture(this: WeakEntity<CanvasView>, hitbox: Hitbox, window: &mut Window) {
-    window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
+    window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
         if phase == DispatchPhase::Capture
             && hitbox.should_handle_scroll(window)
             && this.update(cx, |c, cx| c.route_scroll(e, window, cx)).unwrap_or(false)
@@ -62,7 +62,7 @@ pub(super) fn register_scroll_capture(this: WeakEntity<CanvasView>, hitbox: Hitb
 impl CanvasView {
     /// Scroll senza cmd sopra il canvas: `true` se il canvas l'ha usato per il pan (e il
     /// nodo sotto non deve riceverlo). Cmd+scroll resta allo zoom (`on_scroll`).
-    pub(super) fn route_scroll(&mut self, e: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn route_scroll(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if e.modifiers.platform {
             return false;
         }
@@ -77,7 +77,7 @@ impl CanvasView {
     }
 
     /// Pan del canvas per uno scroll.
-    pub(super) fn pan_by_scroll(&mut self, e: &ScrollWheelEvent, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn pan_by_scroll(&mut self, e: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
         // uno scroll dell'utente cancella un pan di navigazione ancora in corso, altrimenti
         // i due si sommerebbero per il resto dei suoi 160 ms
         self.nav_pan = Task::ready(());
@@ -139,12 +139,13 @@ mod tests {
         assert!(!latch.active(TouchPhase::Moved, at(160, t0)));
     }
 
-    fn wheel(p: Point<Pixels>, dy: f32, phase: TouchPhase) -> ScrollWheelEvent {
-        ScrollWheelEvent {
+    fn wheel(p: Point<Pixels>, dy: f32, phase: TouchPhase) -> ScrollEvent {
+        ScrollEvent {
             position: p,
             delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
             modifiers: Modifiers::default(),
             touch_phase: phase,
+            source: gpui::ScrollSource::Pointer,
         }
     }
 

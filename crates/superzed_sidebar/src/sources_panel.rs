@@ -121,7 +121,7 @@ pub fn kind_icon(kind: ConnectionKind) -> IconName {
     match kind {
         ConnectionKind::Github => IconName::Github,
         ConnectionKind::Hyperdx => IconName::Reader,
-        ConnectionKind::Clickhouse => IconName::DatabaseZap,
+        ConnectionKind::Clickhouse => IconName::Server,
         ConnectionKind::Zabbix => IconName::SignalHigh,
         ConnectionKind::SshTunnel => IconName::ArrowRightLeft,
     }

@@ -493,7 +493,7 @@ mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext};
 
-    fn ks(s: &str) -> Option<Keystroke> {
+    fn ks(s: &'static str) -> Option<Keystroke> {
         Some(Keystroke::parse(s).unwrap())
     }
 
@@ -844,11 +844,12 @@ mod tests {
         assert!(panel_shown(cx));
         let panel = cx.debug_bounds("superzed-shortcut-hints").unwrap();
         let before = canvas.read_with(cx, |c, _| c.viewport().offset);
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: panel.center(),
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(30.))),
             modifiers: Modifiers::default(),
             touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         });
         let after = canvas.read_with(cx, |c, _| c.viewport().offset);
         assert_ne!(before, after, "lo scroll sopra il pannello muove il canvas");
