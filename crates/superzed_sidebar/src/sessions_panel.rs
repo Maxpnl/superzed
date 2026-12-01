@@ -8,14 +8,16 @@ use std::path::{Path, PathBuf};
 use superzed_accounts::{Account, AccountStore};
 use superzed_accounts::meter::{self, LimitsRow, WindowMeter};
 use superzed_actions::SidebarView;
-use superzed_canvas::{NodeId, NodeKind, canvas_for, golden_color};
+use superzed_canvas::{NodeId, NodeKind, canvas_for, golden_color, text_prompt::text_prompt_validated};
 use superzed_sessions::{Session, SessionState, SessionStore};
 use util::ResultExt as _;
 use crate::panel_ui::{group_header, group_is_open, matches_query, panel_header, pill, pill_background, status_dot, status_dot_size};
 use ui::{ContextMenu, Disclosure, Icon, IconButton, IconName, IconSize, KeyBinding, Label, LabelSize, Tooltip, prelude::*, right_click_menu};
 use workspace::{
-    MultiWorkspace, Workspace,
+    MultiWorkspace, Toast, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
+    notifications::NotificationId,
+    superzed_confirm::superzed_confirm_action,
     superzed_tabs::{project_color, project_colors, project_tabs},
 };
 
@@ -688,6 +690,79 @@ fn open_login_chat(workspace: &WeakEntity<Workspace>, account_id: String, window
     });
 }
 
+fn show_account_error(workspace: &WeakEntity<Workspace>, message: String, cx: &mut App) {
+    let workspace = workspace.clone();
+    // chi chiama puo' essere dentro un update del workspace (modale che si chiude)
+    cx.defer(move |cx| {
+        workspace
+            .update(cx, |workspace, cx| workspace.show_toast(account_error_toast(message), cx))
+            .log_err();
+    });
+}
+
+fn account_error_toast(message: String) -> Toast {
+    Toast::new(NotificationId::named("superzed-accounts-error".into()), message)
+}
+
+/// «Create new account…»: chiede il nome, registra l'account e apre la chat su di lui, dove
+/// claude chiede il login. Senza canvas l'account nasce lo stesso (la riga dice «Log in»).
+pub(crate) fn create_account(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let weak_workspace = cx.entity().downgrade();
+    text_prompt_validated(
+        workspace,
+        "New account name",
+        "",
+        |name, cx| AccountStore::global(cx).and_then(|store| store.read(cx).name_error(name)),
+        move |name, window, cx| {
+            let Some(store) = AccountStore::global(cx) else {
+                return;
+            };
+            match store.update(cx, |store, cx| store.create_account(&name, cx)) {
+                Ok(account_id) => open_login_chat(&weak_workspace, account_id, window, cx),
+                Err(error) => show_account_error(&weak_workspace, format!("{error:#}"), cx),
+            }
+        },
+        window,
+        cx,
+    );
+}
+
+/// «Delete account…»: toglie l'account dal registro dopo la conferma; la sua cartella (login
+/// e storico delle chat) resta. Rifiuta finche' ci sono chat aperte su quell'account.
+pub(crate) fn delete_account(workspace: &mut Workspace, account_id: String, window: &mut Window, cx: &mut Context<Workspace>) {
+    let Some(store) = AccountStore::global(cx) else {
+        return;
+    };
+    let Some(account) = store.read(cx).account(&account_id).filter(|account| !account.is_system()).cloned() else {
+        return;
+    };
+    let open_chats = SessionStore::global(cx).map_or(0, |sessions| sessions.read(cx).open_chats(&account_id));
+    if open_chats > 0 {
+        workspace.show_toast(account_error_toast(delete_blocked_message(open_chats, &account.label)), cx);
+        return;
+    }
+    let message = format!("Delete the account “{}”? Its folder with the login and chat history stays on disk.", account.label);
+    let weak_workspace = cx.entity().downgrade();
+    superzed_confirm_action(
+        workspace,
+        message,
+        "Delete",
+        true,
+        move |_, cx| {
+            if let Err(error) = store.update(cx, |store, cx| store.delete_account(&account_id, cx)) {
+                show_account_error(&weak_workspace, format!("{error:#}"), cx);
+            }
+        },
+        window,
+        cx,
+    );
+}
+
+pub(crate) fn delete_blocked_message(open_chats: usize, label: &str) -> String {
+    let chats = if open_chats == 1 { "chat" } else { "chats" };
+    format!("Close the {open_chats} {chats} on “{label}” before deleting it")
+}
+
 /// Voce del menu col tasto destro su un account della sezione «Limits»: una cartella di
 /// progetto aperta e se l'account ne e' gia' escluso (`exclude_from`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -725,29 +800,30 @@ fn open_project_folders(workspace: &WeakEntity<Workspace>, cx: &App) -> Vec<(Sha
 }
 
 /// Menu col tasto destro sul nome di un account: una voce spuntabile per ogni progetto
-/// aperto, «Exclude from <progetto>», che scrive `exclude_from` nel registro.
-fn exclusion_menu(account_id: String, folders: Vec<(SharedString, PathBuf)>, window: &mut Window, cx: &mut App) -> Entity<ContextMenu> {
+/// aperto, «Exclude from <progetto>», che scrive `exclude_from` nel registro; poi
+/// «Create new account…» e «Delete account…» (`account_menu_entries`). Il sistema non sta
+/// nel registro: niente esclusioni.
+fn account_menu(account_id: String, folders: Vec<(SharedString, PathBuf)>, window: &mut Window, cx: &mut App) -> Entity<ContextMenu> {
     ContextMenu::build(window, cx, move |mut menu, _, cx| {
-        let Some(store) = AccountStore::global(cx) else {
-            return menu;
-        };
-        let Some(account) = store.read(cx).account(&account_id).cloned() else {
-            return menu;
-        };
-        let entries = exclusion_entries(&account, &folders, util::paths::home_dir());
-        if entries.is_empty() {
-            return menu.header("No project open");
+        let store = AccountStore::global(cx);
+        let account = store.as_ref().and_then(|store| store.read(cx).account(&account_id).cloned());
+        if let (Some(store), Some(account)) = (store, account.filter(|account| !account.is_system())) {
+            let entries = exclusion_entries(&account, &folders, util::paths::home_dir());
+            let had_entries = !entries.is_empty();
+            for entry in entries {
+                let store = store.clone();
+                let account_id = account_id.clone();
+                let folder = entry.folder.clone();
+                let excluded = entry.excluded;
+                menu = menu.toggleable_entry(format!("Exclude from {}", entry.label), excluded, IconPosition::Start, None, move |_, cx| {
+                    store.update(cx, |s, cx| s.set_excluded_from(&account_id, &folder, !excluded, cx)).log_err();
+                });
+            }
+            if had_entries {
+                menu = menu.separator();
+            }
         }
-        for entry in entries {
-            let store = store.clone();
-            let account_id = account_id.clone();
-            let folder = entry.folder.clone();
-            let excluded = entry.excluded;
-            menu = menu.toggleable_entry(format!("Exclude from {}", entry.label), excluded, IconPosition::Start, None, move |_, cx| {
-                store.update(cx, |s, cx| s.set_excluded_from(&account_id, &folder, !excluded, cx)).log_err();
-            });
-        }
-        menu
+        superzed_accounts::account_menu_entries(menu, &account_id)
     })
 }
 
@@ -765,15 +841,12 @@ fn render_limits_row(row: LimitsRow, workspace: &WeakEntity<Workspace>, folders:
         .debug_selector(move || name_selector)
         .tooltip(Tooltip::text(tip))
         .child(Label::new(row.label.clone()).size(LabelSize::Small).truncate());
-    // l'account di sistema non si esclude: il registro non lo contiene
-    let name = if id == superzed_accounts::SYSTEM_ID {
-        name_div.into_any_element()
-    } else {
+    let name = {
         let folders = folders.to_vec();
         let account_id = id.clone();
         right_click_menu(SharedString::from(format!("superzed-limits-account-menu-{id}")))
             .trigger(move |_, _, _| name_div)
-            .menu(move |window, cx| exclusion_menu(account_id.clone(), folders.clone(), window, cx))
+            .menu(move |window, cx| account_menu(account_id.clone(), folders.clone(), window, cx))
             .into_any_element()
     };
     let body = if row.login_needed {

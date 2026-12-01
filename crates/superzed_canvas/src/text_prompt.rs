@@ -51,12 +51,17 @@ impl TextPromptModal {
     }
 
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |editor, cx| editor.set_text(text, window, cx));
+        self.editor
+            .update(cx, |editor, cx| editor.set_text(text, window, cx));
     }
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).text(cx).trim().to_string();
-        if let Some(error) = self.validate.as_ref().and_then(|validate| validate(&text, cx)) {
+        if let Some(error) = self
+            .validate
+            .as_ref()
+            .and_then(|validate| validate(&text, cx))
+        {
             self.error = Some(error);
             cx.notify();
             return;
@@ -81,7 +86,15 @@ pub fn text_prompt(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    open_prompt(workspace, title.into(), initial, None, on_submit, window, cx);
+    open_prompt(
+        workspace,
+        title.into(),
+        initial,
+        None,
+        on_submit,
+        window,
+        cx,
+    );
 }
 
 /// Come `text_prompt`, ma `validate` puo' respingere il testo: il prompt resta aperto
@@ -95,7 +108,15 @@ pub fn text_prompt_validated(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    open_prompt(workspace, title.into(), initial, Some(Box::new(validate)), on_submit, window, cx);
+    open_prompt(
+        workspace,
+        title.into(),
+        initial,
+        Some(Box::new(validate)),
+        on_submit,
+        window,
+        cx,
+    );
 }
 
 fn open_prompt(
@@ -132,7 +153,11 @@ impl Render for TextPromptModal {
             .w(rems(24.))
             .p_2()
             .gap_1()
-            .child(Label::new(self.title.clone()).size(LabelSize::Small).color(Color::Muted))
+            .child(
+                Label::new(self.title.clone())
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
             .child(self.editor.clone())
             .when_some(self.error.clone(), |this, error| {
                 this.child(Label::new(error).size(LabelSize::Small).color(Color::Error))
@@ -164,7 +189,14 @@ mod tests {
         let got = Rc::new(RefCell::new(None));
         let g = got.clone();
         workspace.update_in(cx, |ws, window, cx| {
-            text_prompt(ws, "Rinomina", "vecchio", move |t, _, _| *g.borrow_mut() = Some(t), window, cx)
+            text_prompt(
+                ws,
+                "Rinomina",
+                "vecchio",
+                move |t, _, _| *g.borrow_mut() = Some(t),
+                window,
+                cx,
+            )
         });
         cx.run_until_parked();
         // il testo iniziale e' selezionato: si scrive sopra
@@ -175,12 +207,23 @@ mod tests {
 
         let g = got.clone();
         workspace.update_in(cx, |ws, window, cx| {
-            text_prompt(ws, "Rinomina", "x", move |t, _, _| *g.borrow_mut() = Some(t), window, cx)
+            text_prompt(
+                ws,
+                "Rinomina",
+                "x",
+                move |t, _, _| *g.borrow_mut() = Some(t),
+                window,
+                cx,
+            )
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
-        assert_eq!(got.borrow().as_deref(), Some("nuovo"), "esc non chiama on_submit");
+        assert_eq!(
+            got.borrow().as_deref(),
+            Some("nuovo"),
+            "esc non chiama on_submit"
+        );
     }
 
     #[gpui::test]
@@ -200,7 +243,10 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         workspace.read_with(cx, |ws, _| {
-            assert_eq!(ws.superzed_state().tab_name.as_ref().map(|n| n.as_ref()), Some("acme-app"));
+            assert_eq!(
+                ws.superzed_state().tab_name.as_ref().map(|n| n.as_ref()),
+                Some("acme-app")
+            );
         });
     }
 
@@ -235,16 +281,31 @@ mod tests {
         modal.update_in(cx, |modal, window, cx| modal.set_text("taken", window, cx));
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        assert!(workspace.read_with(cx, |ws, cx| ws.active_modal::<TextPromptModal>(cx)).is_some());
-        assert_eq!(modal.read_with(cx, |modal, _| modal.error().map(str::to_string)), Some("Already used".to_string()));
+        assert!(
+            workspace
+                .read_with(cx, |ws, cx| ws.active_modal::<TextPromptModal>(cx))
+                .is_some()
+        );
+        assert_eq!(
+            modal.read_with(cx, |modal, _| modal.error().map(str::to_string)),
+            Some("Already used".to_string())
+        );
         assert_eq!(*got.borrow(), None);
 
         modal.update_in(cx, |modal, window, cx| modal.set_text(" free ", window, cx));
         cx.run_until_parked();
-        assert_eq!(modal.read_with(cx, |modal, _| modal.error().map(str::to_string)), None, "modificare il testo toglie l'errore");
+        assert_eq!(
+            modal.read_with(cx, |modal, _| modal.error().map(str::to_string)),
+            None,
+            "modificare il testo toglie l'errore"
+        );
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        assert!(workspace.read_with(cx, |ws, cx| ws.active_modal::<TextPromptModal>(cx)).is_none());
+        assert!(
+            workspace
+                .read_with(cx, |ws, cx| ws.active_modal::<TextPromptModal>(cx))
+                .is_none()
+        );
         assert_eq!(got.borrow().as_deref(), Some("free"));
     }
 }

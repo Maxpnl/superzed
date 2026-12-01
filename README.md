@@ -114,7 +114,7 @@ You will need:
 - Optionally, the [superpowers](https://github.com/obra/superpowers) plugin, so the kanban can follow phases automatically.
 - Optionally, the [`gh`](https://cli.github.com) CLI, logged in, for the GitHub source, Done → GitHub and waits.
 
-**Accounts** live in `~/.config/superzed/accounts.json`. On first launch they are imported from nodeterm if you use it. Otherwise list them yourself:
+**Accounts** live in `~/.config/superzed/accounts.json`. On first launch they are imported from nodeterm if you use it. You can also create or delete an account by right-clicking an account in the Sessions panel's Limits section or in the status bar: a new account opens a chat where Claude Code asks you to log in, and deleting one leaves its folder on disk. Otherwise list them yourself:
 
 ```json
 {

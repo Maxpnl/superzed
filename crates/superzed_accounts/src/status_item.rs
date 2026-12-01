@@ -2,13 +2,14 @@
 //! sotto) del rimanente e la percentuale della finestra piu' stretta, coi colori di
 //! `superzed_sessions::ui::pct_color` (giallo sotto il 20%, rosso sotto il 10%); tooltip
 //! con le barre e i reset di tutti gli account (`limits_tooltip`); icona con tooltip se
-//! le quote non si leggono; click → pannello Sessions con la sezione «Limits» aperta.
+//! le quote non si leggono; click → pannello Sessions con la sezione «Limits» aperta;
+//! tasto destro su un account → crea o cancella un account (`account_menu_entries`).
 use crate::meter::{self, meter};
 use crate::quota::{self, Quota};
-use crate::{Account, AccountStatus, AccountStore};
+use crate::{Account, AccountStatus, AccountStore, SYSTEM_ID};
 use chrono::{DateTime, Utc};
 use gpui::{Context, IntoElement, Render, SharedString, Subscription, Window};
-use ui::{Icon, IconName, IconSize, Tooltip, prelude::*};
+use ui::{ContextMenu, Icon, IconName, IconSize, Tooltip, prelude::*, right_click_menu};
 use workspace::{HideStatusItem, StatusItemView, item::ItemHandle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +84,21 @@ pub fn status_entry(account: &Account, quota: Option<&Quota>, status: &AccountSt
     }
 }
 
+/// «Create new account…» e, tranne che per il sistema (non sta nel registro),
+/// «Delete account…»: in coda al menu col tasto destro di un account.
+pub fn account_menu_entries(menu: ContextMenu, account_id: &str) -> ContextMenu {
+    let menu = menu.entry("Create new account…", None, |window, cx| {
+        window.dispatch_action(Box::new(superzed_actions::CreateAccount), cx)
+    });
+    if account_id == SYSTEM_ID {
+        return menu;
+    }
+    let account_id = account_id.to_string();
+    menu.entry("Delete account…", None, move |window, cx| {
+        window.dispatch_action(Box::new(superzed_actions::DeleteAccount(account_id.clone())), cx)
+    })
+}
+
 pub struct QuotaStatusItem {
     _subscription: Option<Subscription>,
 }
@@ -118,6 +134,8 @@ impl Render for QuotaStatusItem {
             .cursor_pointer()
             .on_click(|_, window, cx| window.dispatch_action(Box::new(superzed_actions::ShowAccountLimits), cx))
             .children(entries.into_iter().map(|e| {
+                let account_id = e.id.clone();
+                let menu_id = SharedString::from(format!("superzed-quota-menu-{}", e.id));
                 let selector = format!("superzed-quota-{}", e.id);
                 let problem_id = SharedString::from(format!("superzed-quota-problem-{}", e.id));
                 let (five_sel, week_sel, pct_sel) = (
@@ -132,7 +150,7 @@ impl Render for QuotaStatusItem {
                     let selector = format!("superzed-quota-bar-{}-{}", e.id, meter::slug(name));
                     meter(*remaining, bar_w, bar_h, cx).debug_selector(move || selector)
                 });
-                h_flex()
+                let account = h_flex()
                     .id(SharedString::from(selector.clone()))
                     .gap_1()
                     .px_1()
@@ -157,7 +175,10 @@ impl Render for QuotaStatusItem {
                             .debug_selector(move || selector)
                             .child(Icon::new(IconName::Warning).size(IconSize::XSmall).color(Color::Warning))
                             .tooltip(Tooltip::text(p))
-                    }))
+                    }));
+                right_click_menu(menu_id)
+                    .trigger(move |_, _, _| account)
+                    .menu(move |window, cx| ContextMenu::build(window, cx, |menu, _, _| account_menu_entries(menu, &account_id)))
             }))
             .into_any_element()
     }

@@ -19,7 +19,7 @@ pub use credentials::{KeychainTokenSource, OauthToken, TokenSource};
 pub use quota::{Limit, Quota};
 pub use registry::{Account, SYSTEM_ID};
 pub use scheduler::{Candidate, Strategy};
-pub use status_item::QuotaStatusItem;
+pub use status_item::{QuotaStatusItem, account_menu_entries};
 pub use store::{AccountEvent, AccountSources, AccountStatus, AccountStore};
 pub use usage::{FetchOutcome, HttpUsageFetcher, UsageFetcher};
 

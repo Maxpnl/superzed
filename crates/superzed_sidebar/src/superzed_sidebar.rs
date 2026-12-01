@@ -57,6 +57,12 @@ pub fn init(cx: &mut App) {
             }
             window.dispatch_action(Box::new(superzed_accounts::RefreshQuotas), cx);
         });
+        workspace.register_action(|ws, _: &superzed_actions::CreateAccount, window, cx| {
+            sessions_panel::create_account(ws, window, cx)
+        });
+        workspace.register_action(|ws, action: &superzed_actions::DeleteAccount, window, cx| {
+            sessions_panel::delete_account(ws, action.0.clone(), window, cx)
+        });
     })
     .detach();
 
@@ -1674,6 +1680,134 @@ mod tests {
         // l'account di sistema non ha il menu
         right_click(cx, "name-system");
         assert!(cx.debug_bounds("MENU_ITEM-Exclude from repo").is_none(), "nessun menu per il sistema");
+    }
+
+    // il menu si apre solo con l'elemento sotto il mouse: prima lo spostamento
+    fn right_click_at(cx: &mut VisualTestContext, selector: &'static str) {
+        let target = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} da cliccare"));
+        cx.simulate_mouse_move(target.center(), None, gpui::Modifiers::default());
+        cx.simulate_mouse_down(target.center(), gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.simulate_mouse_up(target.center(), gpui::MouseButton::Right, gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    /// Come `sessions_with_accounts`, con lo store delle sessioni (chat aperte per account).
+    async fn accounts_and_sessions(cx: &mut TestAppContext) -> (gpui::Entity<Workspace>, tempfile::TempDir, &'static mut VisualTestContext) {
+        let (workspace, dir, cx) = sessions_with_accounts(cx).await;
+        cx.update(|_, cx| {
+            superzed_sessions::init_test(cx, dir.path().join("sessions"), None);
+            menu::init();
+            cx.bind_keys([gpui::KeyBinding::new("enter", menu::Confirm, None)]);
+        });
+        (workspace, dir, cx)
+    }
+
+    #[gpui::test]
+    async fn right_click_on_a_limits_account_creates_an_account_and_opens_its_login_chat(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (workspace, _dir, cx) = accounts_and_sessions(cx).await;
+        cx.update(|_, cx| cx.set_global(superzed_canvas::ClaudePtyOverride(zsh("claude"))));
+        let store = cx.update(|_, cx| superzed_accounts::AccountStore::global(cx).unwrap());
+        right_click_at(cx, limits_selector("name-a1"));
+        for entry in ["Exclude from repo", "Create new account…", "Delete account…"] {
+            let selector: &'static str = Box::leak(format!("MENU_ITEM-{entry}").into_boxed_str());
+            assert!(cx.debug_bounds(selector).is_some(), "voce «{entry}»");
+        }
+        let create = cx.debug_bounds("MENU_ITEM-Create new account…").unwrap();
+        cx.simulate_click(create.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let modal = workspace
+            .read_with(cx, |ws, cx| ws.active_modal::<superzed_canvas::text_prompt::TextPromptModal>(cx))
+            .expect("prompt del nome");
+        modal.update_in(cx, |modal, window, cx| modal.set_text("Acme Lab", window, cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.account("acme-lab").is_some()), "account creato");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(limits_selector("row-acme-lab")).is_some(), "riga del nuovo account");
+        let canvas = workspace.read_with(cx, |ws, _| superzed_canvas::canvas_for(ws).unwrap());
+        let nodes = canvas.read_with(cx, |c, cx| c.terminal_nodes(cx));
+        assert_eq!(nodes.len(), 1, "la chat di login");
+        let key = canvas.read_with(cx, |c, _| c.session_key(nodes[0].0).unwrap().to_string());
+        let sessions = cx.update(|_, cx| superzed_sessions::SessionStore::global(cx).unwrap());
+        assert_eq!(sessions.read_with(cx, |s, _| s.get(&key).unwrap().account_id.clone()), "acme-lab");
+        canvas.update(cx, |c, cx| {
+            let ids: Vec<_> = c.terminal_nodes(cx).into_iter().map(|(id, _)| id).collect();
+            c.remove_nodes(&ids, cx)
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn the_system_account_menu_only_creates(cx: &mut TestAppContext) {
+        let (_workspace, _dir, cx) = sessions_with_accounts(cx).await;
+        right_click_at(cx, limits_selector("name-system"));
+        assert!(cx.debug_bounds("MENU_ITEM-Create new account…").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Delete account…").is_none(), "il sistema non si cancella");
+        assert!(cx.debug_bounds("MENU_ITEM-Exclude from repo").is_none(), "il sistema non si esclude");
+    }
+
+    #[gpui::test]
+    async fn delete_asks_for_confirmation_and_refuses_with_open_chats(cx: &mut TestAppContext) {
+        let (workspace, _dir, cx) = accounts_and_sessions(cx).await;
+        let store = cx.update(|_, cx| superzed_accounts::AccountStore::global(cx).unwrap());
+        let sessions = cx.update(|_, cx| superzed_sessions::SessionStore::global(cx).unwrap());
+        sessions.update(cx, |s, cx| {
+            s.register("k1".into(), "a1".into(), None, superzed_sessions::Phase::New, Default::default(), cx);
+            s.set_account_id("k1", "a1", cx);
+        });
+        let has_modal = |workspace: &gpui::Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| ws.active_modal::<workspace::superzed_confirm::ConfirmModal>(cx).is_some())
+        };
+        let error_toast = workspace::notifications::NotificationId::named("superzed-accounts-error".into());
+
+        cx.dispatch_action(superzed_actions::DeleteAccount("a1".into()));
+        cx.run_until_parked();
+        assert!(!has_modal(&workspace, cx), "con una chat aperta non chiede");
+        workspace.read_with(cx, |ws, _| assert!(ws.has_notification(&error_toast), "toast del rifiuto"));
+        assert_eq!(crate::sessions_panel::delete_blocked_message(1, "a1"), "Close the 1 chat on “a1” before deleting it");
+        assert_eq!(crate::sessions_panel::delete_blocked_message(3, "a1"), "Close the 3 chats on “a1” before deleting it");
+        assert!(store.read_with(cx, |s, _| s.account("a1").is_some()), "resta");
+
+        workspace.update(cx, |ws, cx| ws.dismiss_toast(&error_toast, cx));
+        sessions.update(cx, |s, cx| s.unregister("k1", cx));
+        cx.dispatch_action(superzed_actions::DeleteAccount("a1".into()));
+        cx.run_until_parked();
+        assert!(has_modal(&workspace, cx), "conferma");
+        cx.simulate_keystrokes("y");
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.account("a1").is_none()), "tolto dal registro");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(limits_selector("row-a1")).is_none());
+
+        let before = store.read_with(cx, |s, _| s.accounts().len());
+        cx.dispatch_action(superzed_actions::DeleteAccount(superzed_accounts::SYSTEM_ID.into()));
+        cx.run_until_parked();
+        assert!(!has_modal(&workspace, cx), "il sistema non si cancella");
+        assert_eq!(store.read_with(cx, |s, _| s.accounts().len()), before);
+        workspace.read_with(cx, |ws, _| assert!(!ws.has_notification(&error_toast)));
+    }
+
+    #[gpui::test]
+    async fn right_click_on_a_status_bar_account_offers_create_and_delete(cx: &mut TestAppContext) {
+        let (workspace, _dir, cx) = sessions_with_accounts(cx).await;
+        let item = cx.update(|_, cx| gpui::AppContext::new(cx, |cx| superzed_accounts::QuotaStatusItem::new(cx)));
+        workspace.update_in(cx, |ws, window, cx| {
+            ws.status_bar().update(cx, |sb, cx| sb.add_right_item(item, window, cx))
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        right_click_at(cx, "superzed-quota-a1");
+        assert!(cx.debug_bounds("MENU_ITEM-Create new account…").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Exclude from repo").is_none(), "le esclusioni solo in Limits");
+        let delete = cx.debug_bounds("MENU_ITEM-Delete account…").expect("voce «Delete account…»");
+        cx.simulate_click(delete.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |ws, cx| ws.active_modal::<workspace::superzed_confirm::ConfirmModal>(cx).is_some()));
     }
 
     // Task 22: con il focus in un pannello della sidebar cmd-alt-destra/sinistra non
