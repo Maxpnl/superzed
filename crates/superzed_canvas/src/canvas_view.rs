@@ -2786,7 +2786,22 @@ impl CanvasView {
                                 .icon(ui::IconName::UserGroup)
                                 .action(Box::new(superzed_actions::HandoffChat))
                                 .handler(move |window, cx| {
-                                    c5.update(cx, |c, cx| c.pick_handoff_account(NodeId(id), window, cx)).ok();
+                                    c5.update(cx, |c, cx| {
+                                        c.pick_handoff_account(NodeId(id), handoff::HandoffMode::Handoff, window, cx)
+                                    })
+                                    .ok();
+                                }),
+                        );
+                        let c6 = canvas.clone();
+                        menu = menu.item(
+                            ui::ContextMenuEntry::new("Switch account…")
+                                .icon(ui::IconName::UserGroup)
+                                .action(Box::new(superzed_actions::SwitchAccount))
+                                .handler(move |window, cx| {
+                                    c6.update(cx, |c, cx| {
+                                        c.pick_handoff_account(NodeId(id), handoff::HandoffMode::Switch, window, cx)
+                                    })
+                                    .ok();
                                 }),
                         );
                     }
@@ -3654,6 +3669,9 @@ impl Render for CanvasView {
             }))
             .on_action(cx.listener(|this, _: &superzed_actions::HandoffChat, window, cx| {
                 this.handoff_focused_chat(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &superzed_actions::SwitchAccount, window, cx| {
+                this.switch_focused_chat(window, cx)
             }))
             .on_action(cx.listener(|this, _: &superzed_actions::ZoomToFocusedNode, window, cx| {
                 this.zoom_to_focused_node(window, cx)

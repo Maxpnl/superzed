@@ -3,6 +3,8 @@
 //! nasce una sull'account scelto che lo legge. Con l'account della chat al limite claude
 //! non puo' scrivere nulla: si copia il transcript nell'account scelto e la stessa
 //! conversazione riparte da li' (`--resume`).
+//! Switch account (`cmd-alt-h`) usa lo stesso picker ma sposta sempre il transcript,
+//! qualunque sia il credito dell'account della chat.
 use super::*;
 use crate::automation::Readiness;
 use crate::commit_close::{PendingCommit, Step};
@@ -17,6 +19,38 @@ pub(crate) struct Handoff {
     window: AnyWindowHandle,
     _enter: Option<Task<()>>,
     _check: Option<Task<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum HandoffMode {
+    Handoff,
+    Switch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum HandoffStep {
+    Document,
+    Transfer,
+    SameAccount,
+    Busy,
+}
+
+/// Cosa fa la chat verso l'account scelto. `same_account`: scelto quello della chat;
+/// `at_limit`: l'account della chat e' al limite; `ready`: la chat non sta lavorando.
+pub(crate) fn handoff_step(mode: HandoffMode, same_account: bool, at_limit: bool, ready: bool) -> HandoffStep {
+    match mode {
+        HandoffMode::Handoff if at_limit => {
+            if same_account { HandoffStep::SameAccount } else { HandoffStep::Transfer }
+        }
+        HandoffMode::Handoff => {
+            if ready { HandoffStep::Document } else { HandoffStep::Busy }
+        }
+        HandoffMode::Switch if same_account => HandoffStep::SameAccount,
+        // al limite claude non scrive piu' nulla: copiare il transcript e' sicuro anche a
+        // turno in corso; con credito il turno andrebbe perso nella copia
+        HandoffMode::Switch if at_limit || ready => HandoffStep::Transfer,
+        HandoffMode::Switch => HandoffStep::Busy,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,10 +128,24 @@ impl CanvasView {
         let Some(node) = self.target_nodes(window, cx).first().copied() else {
             return;
         };
-        self.pick_handoff_account(node, window, cx);
+        self.pick_handoff_account(node, HandoffMode::Handoff, window, cx);
     }
 
-    pub(super) fn pick_handoff_account(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+    /// `cmd-alt-h`: picker degli account per spostare la chat con il focus.
+    pub(super) fn switch_focused_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(node) = self.target_nodes(window, cx).first().copied() else {
+            return;
+        };
+        self.pick_handoff_account(node, HandoffMode::Switch, window, cx);
+    }
+
+    pub(super) fn pick_handoff_account(
+        &mut self,
+        node: NodeId,
+        mode: HandoffMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.model.frame(node).is_none_or(|f| f.kind != NodeKind::Claude) || self.handoffs.contains_key(&node) {
             return;
         }
@@ -110,7 +158,12 @@ impl CanvasView {
             return;
         };
         let Some(store) = superzed_accounts::AccountStore::global(cx) else {
-            self.start_handoff(node, superzed_accounts::SYSTEM_ID.to_string(), window, cx);
+            // senza store c'e' solo l'account di sistema, che e' gia' quello della chat
+            if mode == HandoffMode::Switch {
+                self.warn("The chat is already on this account: choose another one".to_string(), cx);
+            } else {
+                self.start_handoff(node, superzed_accounts::SYSTEM_ID.to_string(), mode, window, cx);
+            }
             return;
         };
         let loads = superzed_accounts::current_loads(cx);
@@ -128,7 +181,7 @@ impl CanvasView {
                 selected,
                 move |id, window, cx| {
                     window.defer(cx, move |window, cx| {
-                        canvas.update(cx, |c, cx| c.start_handoff(node, id, window, cx)).ok();
+                        canvas.update(cx, |c, cx| c.start_handoff(node, id, mode, window, cx)).ok();
                     });
                 },
                 window,
@@ -162,21 +215,42 @@ impl CanvasView {
         })
     }
 
-    fn start_handoff(&mut self, node: NodeId, account_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_handoff(
+        &mut self,
+        node: NodeId,
+        account_id: String,
+        mode: HandoffMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.chat_session(node, cx) else {
             return;
         };
-        if self.account_at_limit(&session.account_id, cx) {
-            if account_id == session.account_id {
-                self.warn("This account is at its limit: choose another one for the handoff".to_string(), cx);
-            } else {
+        let same_account = account_id == session.account_id;
+        let at_limit = self.account_at_limit(&session.account_id, cx);
+        let ready = self.chat_readiness(node, cx) == Readiness::Ready;
+        match handoff_step(mode, same_account, at_limit, ready) {
+            HandoffStep::Document => {}
+            HandoffStep::Transfer => {
                 self.transfer_chat(node, &account_id, session, window, cx);
+                return;
             }
-            return;
-        }
-        if self.chat_readiness(node, cx) != Readiness::Ready {
-            self.warn("The chat is busy: wait for it to finish before the handoff".to_string(), cx);
-            return;
+            HandoffStep::SameAccount => {
+                let message = match mode {
+                    HandoffMode::Handoff => "This account is at its limit: choose another one for the handoff",
+                    HandoffMode::Switch => "The chat is already on this account: choose another one",
+                };
+                self.warn(message.to_string(), cx);
+                return;
+            }
+            HandoffStep::Busy => {
+                let message = match mode {
+                    HandoffMode::Handoff => "The chat is busy: wait for it to finish before the handoff",
+                    HandoffMode::Switch => "The chat is busy: wait for it to finish before switching account",
+                };
+                self.warn(message.to_string(), cx);
+                return;
+            }
         }
         let Some(root) = self.project_cwd(cx) else {
             return;
@@ -242,7 +316,8 @@ impl CanvasView {
         self.next_claude_origin = None;
     }
 
-    /// Account al limite: la conversazione passa all'altro account copiandone il transcript.
+    /// Account al limite o Switch account: la conversazione passa all'altro account
+    /// copiandone il transcript.
     fn transfer_chat(
         &mut self,
         node: NodeId,
@@ -422,6 +497,24 @@ mod tests {
         let slug = title_slug("una chat dal titolo davvero molto lungo che non finisce mai piu");
         assert!(slug.len() <= 40, "{slug}");
         assert!(slug.starts_with("una-chat-dal-titolo"));
+    }
+
+    #[test]
+    fn handoff_step_keeps_the_handoff_and_switch_always_transfers() {
+        use HandoffMode::*;
+        use HandoffStep::*;
+        // handoff: come oggi
+        assert_eq!(handoff_step(Handoff, false, false, true), Document);
+        assert_eq!(handoff_step(Handoff, true, false, true), Document);
+        assert_eq!(handoff_step(Handoff, false, false, false), Busy);
+        assert_eq!(handoff_step(Handoff, false, true, false), Transfer);
+        assert_eq!(handoff_step(Handoff, true, true, true), SameAccount);
+        // switch: sempre lo spostamento
+        assert_eq!(handoff_step(Switch, false, false, true), Transfer);
+        assert_eq!(handoff_step(Switch, false, false, false), Busy);
+        assert_eq!(handoff_step(Switch, false, true, false), Transfer);
+        assert_eq!(handoff_step(Switch, true, false, true), SameAccount);
+        assert_eq!(handoff_step(Switch, true, true, false), SameAccount);
     }
 
     #[test]

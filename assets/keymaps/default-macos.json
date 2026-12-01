@@ -1873,6 +1873,9 @@
       // superzed: handoff della chat con il focus su un altro account (nel workspace
       // cmd-shift-h resta la sostituzione nella ricerca di progetto)
       "cmd-shift-h": "superzed::HandoffChat",
+      // superzed: sposta la chat con il focus su un altro account (fuori dal canvas
+      // cmd-alt-h resta zed::HideOthers)
+      "cmd-alt-h": "superzed::SwitchAccount",
       // superzed: navigazione tra le chat (kanban, Automazioni, nodi liberi); nelle note
       // (Editor, piu' profondo) cmd+frecce restano quelle dell'editor
       "cmd-up": "superzed::FocusChatUp",
