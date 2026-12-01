@@ -110,6 +110,11 @@ impl SessionStore {
         out
     }
 
+    /// Chat aperte dell'account, qualunque sia il loro stato.
+    pub fn open_chats(&self, account_id: &str) -> usize {
+        self.sessions.values().filter(|session| session.account_id == account_id).count()
+    }
+
     /// Sessione di fondo: nessun avanzamento automatico di fase e `Stop` → `Idle`.
     pub fn set_background(&mut self, key: &str, on: bool) {
         if on {
@@ -610,6 +615,20 @@ mod tests {
             store.read_with(cx, |s, _| s.get("k").unwrap().save_data()),
             serde_json::json!({"phase": "brainstorming"})
         );
+    }
+
+    #[gpui::test]
+    fn open_chats_counts_every_session_of_the_account(cx: &mut TestAppContext) {
+        let store = cx.update(|cx| init_test(cx, "/tmp/cfg".into(), None));
+        store.update(cx, |s, cx| {
+            s.register("k1".into(), "alice".into(), None, crate::Phase::New, Default::default(), cx);
+            s.register("k2".into(), "alice".into(), None, crate::Phase::New, Default::default(), cx);
+            s.set_account_id("k1", "a1", cx);
+            s.set_account_id("k2", "a1", cx);
+            assert_eq!((s.open_chats("a1"), s.open_chats("a2")), (2, 0));
+            s.unregister("k1", cx);
+            assert_eq!(s.open_chats("a1"), 1);
+        });
     }
 
     #[gpui::test]

@@ -84,6 +84,8 @@ actions!(
         /// Apre il pannello Sessions con la sezione «Limits» aperta (clic sui limiti
         /// della status bar).
         ShowAccountLimits,
+        /// Crea un account claude: chiede il nome, lo registra e apre la chat di login.
+        CreateAccount,
     ]
 );
 
@@ -91,6 +93,11 @@ actions!(
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = superzed)]
 pub struct ActivateProjectTab(pub usize);
+
+/// Toglie un account dal registro di superzed, dopo conferma: la sua cartella resta sul disco.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = superzed)]
+pub struct DeleteAccount(pub String);
 
 /// Mostra la vista n della sidebar: 1 file, 2 git, 3 sessioni, 4 ricerca, 5 notifiche, 6 fonti.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
@@ -146,6 +153,8 @@ pub const ALL_ACTION_NAMES: &[&str] = &[
     "superzed::FocusNextArea",
     "superzed::FocusPreviousArea",
     "superzed::ShowAccountLimits",
+    "superzed::CreateAccount",
+    "superzed::DeleteAccount",
 ];
 
 /// Non registra nulla: le azioni si registrano da sole. Serve a linkare il crate.
