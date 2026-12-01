@@ -268,6 +268,10 @@ impl AccountStore {
 
     fn finish_fetch(&mut self, id: &str, outcome: ReadOutcome, now: DateTime<Utc>, cx: &mut Context<Self>) {
         self.in_flight.remove(id);
+        // account cancellato mentre la lettura era in volo: non deve tornare nelle mappe
+        if !self.accounts.iter().any(|account| account.id == id) {
+            return;
+        }
         let (mut status, value, transient) = match outcome {
             ReadOutcome::Done { status, value, transient } => (status, value, transient),
             // si salta: uno stato buono resta, si riprova al prossimo tick
@@ -1395,6 +1399,31 @@ mod tests {
         store.update(cx, |s, cx| s.delete_account("acme-lab", cx)).unwrap();
         assert!(folder.is_dir(), "la cartella di un account cancellato resta e si riusa");
         assert_eq!(store.update(cx, |s, cx| s.create_account("Acme Lab", cx)).unwrap(), "acme-lab");
+    }
+
+    // Una lettura in volo che finisce dopo la cancellazione non rimette l'account nelle mappe.
+    #[gpui::test]
+    fn a_fetch_finishing_after_the_delete_leaves_no_trace(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _t, fetcher) = cx.update(|cx| {
+            superzed_sessions::init_test(cx, dir.path().join("claude"), None);
+            crate::test_support::fixture_store(cx, dir.path(), &[(1., 1.), (2., 2.)])
+        });
+        cx.run_until_parked();
+        fetcher.hang("tok-a1", true);
+        store.update(cx, |s, cx| s.refresh_due(Duration::ZERO, cx));
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.in_flight.contains("a1")), "lettura di a1 in volo");
+        store.update(cx, |s, cx| s.delete_account("a1", cx)).unwrap();
+        // allo scadere del tempo la lettura appesa finisce con un errore
+        cx.executor().advance_clock(FETCH_TIMEOUT + Duration::from_secs(1));
+        cx.run_until_parked();
+        store.read_with(cx, |s, _| {
+            assert!(!s.statuses.contains_key("a1"), "nessuno stato");
+            assert!(s.quota("a1").is_none(), "nessuna quota");
+            assert!(!s.last_fetch.contains_key("a1") && !s.retry.contains_key("a1"));
+            assert!(!s.in_flight.contains("a1"));
+        });
     }
 
     #[gpui::test]

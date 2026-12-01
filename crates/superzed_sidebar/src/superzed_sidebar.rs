@@ -1677,9 +1677,9 @@ mod tests {
         let saved = superzed_accounts::registry::read_registry(&registry).unwrap().unwrap();
         assert!(saved.accounts[0].exclude_from.is_empty());
 
-        // l'account di sistema non ha il menu
+        // l'account di sistema ha il menu, ma senza esclusioni
         right_click(cx, "name-system");
-        assert!(cx.debug_bounds("MENU_ITEM-Exclude from repo").is_none(), "nessun menu per il sistema");
+        assert!(cx.debug_bounds("MENU_ITEM-Exclude from repo").is_none(), "il sistema non si esclude");
     }
 
     // il menu si apre solo con l'elemento sotto il mouse: prima lo spostamento
@@ -1728,6 +1728,8 @@ mod tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         assert!(cx.debug_bounds(limits_selector("row-acme-lab")).is_some(), "riga del nuovo account");
+        // i token finti non hanno «acme-lab»: come un account vero appena creato, senza login
+        assert!(cx.debug_bounds(limits_selector("login-needed-acme-lab")).is_some(), "«Login needed»");
         let canvas = workspace.read_with(cx, |ws, _| superzed_canvas::canvas_for(ws).unwrap());
         let nodes = canvas.read_with(cx, |c, cx| c.terminal_nodes(cx));
         assert_eq!(nodes.len(), 1, "la chat di login");
@@ -1774,6 +1776,21 @@ mod tests {
 
         workspace.update(cx, |ws, cx| ws.dismiss_toast(&error_toast, cx));
         sessions.update(cx, |s, cx| s.unregister("k1", cx));
+        // una chat aperta mentre la conferma e' a schermo blocca ancora la cancellazione
+        cx.dispatch_action(superzed_actions::DeleteAccount("a1".into()));
+        cx.run_until_parked();
+        assert!(has_modal(&workspace, cx), "nessuna chat aperta: chiede");
+        sessions.update(cx, |s, cx| {
+            s.register("k2".into(), "a1".into(), None, superzed_sessions::Phase::New, Default::default(), cx);
+            s.set_account_id("k2", "a1", cx);
+        });
+        cx.simulate_keystrokes("y");
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.account("a1").is_some()), "resta: chat aperta nel frattempo");
+        workspace.read_with(cx, |ws, _| assert!(ws.has_notification(&error_toast), "toast del rifiuto"));
+
+        workspace.update(cx, |ws, cx| ws.dismiss_toast(&error_toast, cx));
+        sessions.update(cx, |s, cx| s.unregister("k2", cx));
         cx.dispatch_action(superzed_actions::DeleteAccount("a1".into()));
         cx.run_until_parked();
         assert!(has_modal(&workspace, cx), "conferma");

@@ -749,6 +749,12 @@ pub(crate) fn delete_account(workspace: &mut Workspace, account_id: String, wind
         "Delete",
         true,
         move |_, cx| {
+            // una chat aperta mentre la conferma era a schermo blocca ancora la cancellazione
+            let open_chats = SessionStore::global(cx).map_or(0, |sessions| sessions.read(cx).open_chats(&account_id));
+            if open_chats > 0 {
+                show_account_error(&weak_workspace, delete_blocked_message(open_chats, &account.label), cx);
+                return;
+            }
             if let Err(error) = store.update(cx, |store, cx| store.delete_account(&account_id, cx)) {
                 show_account_error(&weak_workspace, format!("{error:#}"), cx);
             }
