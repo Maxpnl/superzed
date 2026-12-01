@@ -406,6 +406,60 @@ impl AccountStore {
         Ok(())
     }
 
+    /// Il motivo per cui `name` non va bene come nome di un account nuovo.
+    pub fn name_error(&self, name: &str) -> Option<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Some("Enter a name".to_string());
+        }
+        let wanted = name.to_lowercase();
+        self.accounts
+            .iter()
+            .any(|a| a.label.to_lowercase() == wanted)
+            .then(|| format!("An account named \u{201c}{name}\u{201d} already exists"))
+    }
+
+    /// Crea un account senza login: la cartella e' `claude-accounts/<id>` accanto al registro
+    /// e il primo login lo fa Claude Code. Torna l'id.
+    pub fn create_account(&mut self, name: &str, cx: &mut Context<Self>) -> anyhow::Result<String> {
+        if let Some(error) = self.name_error(name) {
+            anyhow::bail!(error);
+        }
+        let name = name.trim();
+        let taken: Vec<&str> = self.accounts.iter().map(|a| a.id.as_str()).collect();
+        let id = crate::registry::account_id_for(name, &taken);
+        let folder = self.registry_path.with_file_name("claude-accounts").join(&id);
+        std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+        let account = Account { id: id.clone(), label: name.to_string(), email: None, config_dir: Some(folder), exclude_from: Vec::new() };
+        let mut saved = self.accounts[1..].to_vec();
+        saved.push(account.clone());
+        crate::registry::write_registry(&self.registry_path, self.strategy, &saved)?;
+        self.accounts.push(account);
+        self.refresh_due(Duration::ZERO, cx);
+        cx.emit(AccountEvent::Changed);
+        cx.notify();
+        Ok(id)
+    }
+
+    /// Toglie l'account dal registro; la sua cartella di configurazione resta dov'e'.
+    pub fn delete_account(&mut self, account_id: &str, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.accounts.iter().any(|a| a.id == account_id && !a.is_system()),
+            "account {account_id} not in the registry"
+        );
+        let saved: Vec<Account> = self.accounts[1..].iter().filter(|a| a.id != account_id).cloned().collect();
+        crate::registry::write_registry(&self.registry_path, self.strategy, &saved)?;
+        self.accounts.retain(|a| a.id != account_id);
+        self.statuses.remove(account_id);
+        self.quotas.remove(account_id);
+        self.last_fetch.remove(account_id);
+        self.retry.remove(account_id);
+        self.in_flight.remove(account_id);
+        cx.emit(AccountEvent::Changed);
+        cx.notify();
+        Ok(())
+    }
+
     /// `project`: cartella del progetto, per le esclusioni `exclude_from` degli account.
     pub fn candidates(&self, loads: &HashMap<String, AccountLoad>, project: Option<&Path>) -> Vec<Candidate> {
         let home = util::paths::home_dir();
@@ -1289,5 +1343,75 @@ mod tests {
         let saved = crate::registry::read_registry(&dir.path().join("accounts.json")).unwrap().unwrap();
         assert_eq!(saved.accounts.len(), 3);
         assert_eq!(saved.scheduler, crate::scheduler::Strategy::Headroom, "il reimport conserva la strategia");
+    }
+
+    fn account_ids(store: &Entity<AccountStore>, cx: &mut TestAppContext) -> Vec<String> {
+        store.read_with(cx, |s, _| s.accounts().iter().map(|a| a.id.clone()).collect())
+    }
+
+    #[gpui::test]
+    fn create_and_delete_update_the_store_and_the_registry_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _t, _f) = cx.update(|cx| {
+            superzed_sessions::init_test(cx, dir.path().join("claude"), None);
+            crate::test_support::fixture_store(cx, dir.path(), &[(1., 1.), (2., 2.)])
+        });
+        cx.run_until_parked();
+        let registry_path = dir.path().join("accounts.json");
+        let saved_ids = || -> Vec<String> {
+            let saved = crate::registry::read_registry(&registry_path).unwrap().unwrap();
+            saved.accounts.iter().map(|a| a.id.clone()).collect()
+        };
+
+        assert_eq!(store.read_with(cx, |s, _| s.name_error("  ")).as_deref(), Some("Enter a name"));
+        assert_eq!(
+            store.read_with(cx, |s, _| s.name_error(" A1 ")).as_deref(),
+            Some("An account named \u{201c}A1\u{201d} already exists")
+        );
+        assert_eq!(
+            store.read_with(cx, |s, _| s.name_error("Sistema")).as_deref(),
+            Some("An account named \u{201c}Sistema\u{201d} already exists")
+        );
+        assert_eq!(store.read_with(cx, |s, _| s.name_error("Acme Lab")), None);
+
+        let id = store.update(cx, |s, cx| s.create_account(" Acme Lab ", cx)).unwrap();
+        assert_eq!(id, "acme-lab");
+        let created = store.read_with(cx, |s, _| s.account("acme-lab").cloned()).unwrap();
+        let folder = dir.path().join("claude-accounts").join("acme-lab");
+        assert_eq!((created.label.as_str(), created.email, created.config_dir), ("Acme Lab", None, Some(folder.clone())));
+        assert!(folder.is_dir());
+        assert_eq!(saved_ids(), ["a1", "a2", "acme-lab"]);
+        assert!(store.update(cx, |s, cx| s.create_account("acme lab", cx)).is_err(), "nome gia' preso");
+
+        let a1_folder = dir.path().join("cfg-a1");
+        std::fs::create_dir_all(&a1_folder).unwrap();
+        store.update(cx, |s, cx| s.delete_account("a1", cx)).unwrap();
+        assert!(store.read_with(cx, |s, _| s.account("a1").is_none()));
+        assert_eq!(saved_ids(), ["a2", "acme-lab"]);
+        assert!(a1_folder.is_dir(), "la cartella non si tocca");
+        assert!(store.update(cx, |s, cx| s.delete_account("system", cx)).is_err());
+        assert!(store.update(cx, |s, cx| s.delete_account("nope", cx)).is_err());
+
+        store.update(cx, |s, cx| s.delete_account("acme-lab", cx)).unwrap();
+        assert!(folder.is_dir(), "la cartella di un account cancellato resta e si riusa");
+        assert_eq!(store.update(cx, |s, cx| s.create_account("Acme Lab", cx)).unwrap(), "acme-lab");
+    }
+
+    #[gpui::test]
+    fn a_failed_registry_write_changes_nothing(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _t, _f) = cx.update(|cx| {
+            superzed_sessions::init_test(cx, dir.path().join("claude"), None);
+            crate::test_support::fixture_store(cx, dir.path(), &[(1., 1.), (2., 2.)])
+        });
+        cx.run_until_parked();
+        // Una cartella al posto del file rende il rename fallire anche se i test girano come root.
+        let registry_path = dir.path().join("accounts.json");
+        std::fs::remove_file(&registry_path).unwrap();
+        std::fs::create_dir(&registry_path).unwrap();
+
+        assert!(store.update(cx, |s, cx| s.create_account("Acme Lab", cx)).is_err());
+        assert!(store.update(cx, |s, cx| s.delete_account("a1", cx)).is_err());
+        assert_eq!(account_ids(&store, cx), ["system", "a1", "a2"]);
     }
 }

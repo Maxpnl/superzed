@@ -166,6 +166,27 @@ pub fn read_registry(path: &Path) -> anyhow::Result<Option<Registry>> {
     Ok(Some(Registry { scheduler, accounts }))
 }
 
+/// Id di un account nuovo, ricavato dal nome; se e' gia' preso aggiunge `-2`, `-3`, ...
+pub fn account_id_for(name: &str, taken: &[&str]) -> String {
+    let mut slug = String::new();
+    for character in name.chars().flat_map(char::to_lowercase) {
+        if character.is_alphanumeric() {
+            slug.push(character);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    let base = if slug.is_empty() { "account" } else { slug };
+    let mut candidate = base.to_string();
+    let mut suffix = 2;
+    while taken.contains(&candidate.as_str()) {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
 /// Scrittura atomica (file temporaneo accanto + rename).
 pub fn write_registry(path: &Path, scheduler: Strategy, accounts: &[Account]) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
@@ -221,6 +242,16 @@ pub fn load_or_import(registry: &Path, nodeterm_dir: &Path) -> Registry {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn account_ids_come_from_the_name_and_skip_taken_ones() {
+        assert_eq!(account_id_for("Acme Lab", &[]), "acme-lab");
+        assert_eq!(account_id_for("  work!  ", &["work"]), "work-2");
+        assert_eq!(account_id_for("work", &["work", "work-2"]), "work-3");
+        assert_eq!(account_id_for("!!!", &[]), "account");
+        assert_eq!(account_id_for("🙂", &["account"]), "account-2");
+        assert_eq!(account_id_for("System", &[SYSTEM_ID]), format!("{SYSTEM_ID}-2"));
+    }
 
     const SETTINGS: &str = r#"{
         "usagePercentMode": "remaining",
