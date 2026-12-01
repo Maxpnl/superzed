@@ -46,8 +46,9 @@ pub(crate) fn handoff_step(mode: HandoffMode, same_account: bool, at_limit: bool
             if ready { HandoffStep::Document } else { HandoffStep::Busy }
         }
         HandoffMode::Switch if same_account => HandoffStep::SameAccount,
-        // al limite claude non scrive piu' nulla: copiare il transcript e' sicuro anche a
-        // turno in corso; con credito il turno andrebbe perso nella copia
+        // `at_limit` e' una finestra usata al 99% o piu', non esaurita: una chat al lavoro
+        // puo' ancora scrivere e la copia la taglia a meta' turno; sotto il limite si
+        // aspetta che il turno finisca
         HandoffMode::Switch if at_limit || ready => HandoffStep::Transfer,
         HandoffMode::Switch => HandoffStep::Busy,
     }
@@ -57,6 +58,7 @@ pub(crate) fn handoff_step(mode: HandoffMode, same_account: bool, at_limit: bool
 const SWITCH_DEADLINE: Duration = Duration::from_secs(30);
 /// Quanto resta «da → a» nel titolo della chat spostata.
 const SWITCH_SHOWN: Duration = Duration::from_secs(10);
+const NO_CONVERSATION: &str = "The chat has no conversation to move yet";
 
 /// Chat spostata su un altro account che non ha ancora confermato di aver ripreso la
 /// conversazione (chiave: il nodo nuovo).
@@ -318,17 +320,24 @@ impl CanvasView {
     }
 
     /// Chiude la chat e ne apre una sull'account al suo posto (stessa colonna del kanban o
-    /// stesso punto del canvas). Restituisce il nodo nuovo.
+    /// stesso punto del canvas). Con `keep_look` il nodo nuovo riprende titolo, colore,
+    /// golden e (fuori dal kanban) dimensione del vecchio. Restituisce il nodo nuovo.
     fn replace_chat(
         &mut self,
         node: NodeId,
         account: superzed_accounts::Account,
         saved: superzed_sessions::SavedSession,
         prompt: Option<&str>,
+        keep_look: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<NodeId> {
         let placement = self.placement(node)?;
+        let look = self
+            .model
+            .frame(node)
+            .filter(|_| keep_look)
+            .map(|frame| (frame.title.clone(), frame.color, frame.golden, frame.size));
         self.remove_nodes(&[node], cx);
         match placement {
             Placement::Kanban => {
@@ -347,7 +356,20 @@ impl CanvasView {
         self.dock_next_claude = None;
         self.next_claude_origin = None;
         // il nodo entra nel modello subito, con la chiave in `pending_sessions` finche' il PTY parte
-        self.node_for_session_key(&key)
+        let new_node = self.node_for_session_key(&key)?;
+        if let Some((title, color, golden, size)) = look
+            && let Some(frame) = self.model.frame_mut(new_node)
+        {
+            frame.title = title;
+            frame.color = color;
+            frame.golden = golden;
+            // nel kanban la dimensione la decide il layout della colonna
+            if placement != Placement::Kanban {
+                frame.size = size;
+            }
+            self.nodes_changed(cx);
+        }
+        Some(new_node)
     }
 
     /// Account al limite o Switch account: la conversazione passa all'altro account
@@ -364,8 +386,14 @@ impl CanvasView {
             self.warn(format!("The account “{account_id}” is no longer registered"), cx);
             return;
         };
+        let needs_login =
+            superzed_accounts::AccountStore::global(cx).is_some_and(|store| store.read(cx).status(account_id).needs_login());
+        if needs_login {
+            self.warn(format!("Log in to “{}” before moving the chat there", account.label), cx);
+            return;
+        }
         let (Some(session_id), Some(transcript)) = (session.session_id.clone(), session.transcript.clone()) else {
-            self.warn("The chat has no conversation to move yet".to_string(), cx);
+            self.warn(NO_CONVERSATION.to_string(), cx);
             return;
         };
         let Some(target) = transcript_target(&transcript, &self.account_config_dir(&account, cx)) else {
@@ -383,22 +411,28 @@ impl CanvasView {
         };
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
+            // `SessionStart` da' il path del transcript prima che claude lo scriva: senza
+            // file la chat non ha ancora una conversazione da spostare
             let copied = cx
                 .background_spawn(async move {
+                    if !transcript.is_file() {
+                        return anyhow::Ok(false);
+                    }
                     if let Some(dir) = target.parent() {
                         std::fs::create_dir_all(dir)?;
                     }
                     std::fs::copy(&transcript, &target)?;
-                    anyhow::Ok(())
+                    anyhow::Ok(true)
                 })
                 .await;
             cx.update_window(window_handle, |_, window, cx| {
                 this.update(cx, |c, cx| match copied {
-                    Ok(()) => {
-                        if let Some(new_node) = c.replace_chat(node, account, saved, None, window, cx) {
+                    Ok(true) => {
+                        if let Some(new_node) = c.replace_chat(node, account, saved, None, true, window, cx) {
                             c.expect_switch(new_node, from, to, session_id, cx);
                         }
                     }
+                    Ok(false) => c.warn(NO_CONVERSATION.to_string(), cx),
                     Err(error) => c.warn(format!("Couldn't move the chat to the other account: {error}"), cx),
                 })
             })
@@ -565,7 +599,7 @@ impl CanvasView {
         };
         let phase = self.chat_session(node, cx).map(|s| s.phase).unwrap_or_default();
         let saved = superzed_sessions::SavedSession { phase, ..Default::default() };
-        self.replace_chat(node, account, saved, Some(&resume_prompt(&entry.path)), window, cx);
+        self.replace_chat(node, account, saved, Some(&resume_prompt(&entry.path)), false, window, cx);
     }
 }
 

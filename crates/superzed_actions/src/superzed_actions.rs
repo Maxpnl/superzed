@@ -51,7 +51,8 @@ actions!(
         /// handoff, la chat si chiude e una nuova sull'account lo riprende (account al
         /// limite: la stessa conversazione si sposta sull'altro account).
         HandoffChat,
-        /// Sposta la chat con il focus su un account scelto: la stessa conversazione riparte lì (copia del transcript), qualunque sia il credito.
+        /// Sposta la chat con il focus su un account scelto: la stessa conversazione
+        /// riparte lì (copia del transcript), qualunque sia il credito.
         SwitchAccount,
         /// Rinomina la tab di progetto attiva.
         RenameProjectTab,

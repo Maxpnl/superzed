@@ -8609,6 +8609,10 @@ mod tests {
         for stack in [&canvas[..], &["Workspace", "Canvas", "Terminal"][..]] {
             assert_eq!(superzed_resolve(cx, "cmd-shift-h", stack).as_deref(), Some("superzed::HandoffChat"), "{stack:?}");
         }
+        // superzed: cmd-alt-h sposta la chat con il focus su un altro account
+        for stack in [&canvas[..], &["Workspace", "Canvas", "Terminal"][..]] {
+            assert_eq!(superzed_resolve(cx, "cmd-alt-h", stack).as_deref(), Some("superzed::SwitchAccount"), "{stack:?}");
+        }
         // superzed: kanban (2b)
         assert_eq!(superzed_resolve(cx, "cmd-alt-k", &canvas).as_deref(), Some("superzed::OpenKanban"));
         let kanban = ["Workspace", "Canvas", "Kanban"];
