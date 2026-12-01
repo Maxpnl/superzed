@@ -53,6 +53,40 @@ pub(crate) fn handoff_step(mode: HandoffMode, same_account: bool, at_limit: bool
     }
 }
 
+/// Quanto si aspetta che il claude ripreso sull'altro account confermi la conversazione.
+const SWITCH_DEADLINE: Duration = Duration::from_secs(30);
+/// Quanto resta «da → a» nel titolo della chat spostata.
+const SWITCH_SHOWN: Duration = Duration::from_secs(10);
+
+/// Chat spostata su un altro account che non ha ancora confermato di aver ripreso la
+/// conversazione (chiave: il nodo nuovo).
+pub(crate) struct PendingSwitch {
+    from: SharedString,
+    to: SharedString,
+    session_id: String,
+    _deadline: Task<()>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SwitchOutcome {
+    Waiting,
+    Confirmed,
+    Failed,
+}
+
+/// La sessione nasce gia' registrata con l'id atteso: solo il transcript, che arriva con un
+/// hook del claude nuovo, dice che ha davvero ripreso quella conversazione.
+pub(crate) fn switch_outcome(expected_session_id: &str, session: Option<&superzed_sessions::Session>) -> SwitchOutcome {
+    match session {
+        Some(session) => match session.session_id.as_deref() {
+            Some(id) if id != expected_session_id => SwitchOutcome::Failed,
+            Some(_) if session.transcript.is_some() => SwitchOutcome::Confirmed,
+            _ => SwitchOutcome::Waiting,
+        },
+        None => SwitchOutcome::Waiting,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Placement {
     Kanban,
@@ -215,7 +249,7 @@ impl CanvasView {
         })
     }
 
-    fn start_handoff(
+    pub(crate) fn start_handoff(
         &mut self,
         node: NodeId,
         account_id: String,
@@ -284,7 +318,7 @@ impl CanvasView {
     }
 
     /// Chiude la chat e ne apre una sull'account al suo posto (stessa colonna del kanban o
-    /// stesso punto del canvas).
+    /// stesso punto del canvas). Restituisce il nodo nuovo.
     fn replace_chat(
         &mut self,
         node: NodeId,
@@ -293,10 +327,8 @@ impl CanvasView {
         prompt: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(placement) = self.placement(node) else {
-            return;
-        };
+    ) -> Option<NodeId> {
+        let placement = self.placement(node)?;
         self.remove_nodes(&[node], cx);
         match placement {
             Placement::Kanban => {
@@ -314,6 +346,8 @@ impl CanvasView {
         // se `open_terminal_with_spec` e' uscito prima di leggerli, non restano accesi
         self.dock_next_claude = None;
         self.next_claude_origin = None;
+        // il nodo entra nel modello subito, con la chiave in `pending_sessions` finche' il PTY parte
+        self.node_for_session_key(&key)
     }
 
     /// Account al limite o Switch account: la conversazione passa all'altro account
@@ -338,8 +372,11 @@ impl CanvasView {
             self.warn(format!("Unexpected transcript path: {}", transcript.display()), cx);
             return;
         };
+        // etichette, come nel titolo del nodo
+        let from = SharedString::from(session.account.clone());
+        let to = SharedString::from(account.label.clone());
         let saved = superzed_sessions::SavedSession {
-            session_id: Some(session_id),
+            session_id: Some(session_id.clone()),
             phase: session.phase,
             account: None,
             times: session.times,
@@ -357,7 +394,11 @@ impl CanvasView {
                 .await;
             cx.update_window(window_handle, |_, window, cx| {
                 this.update(cx, |c, cx| match copied {
-                    Ok(()) => c.replace_chat(node, account, saved, None, window, cx),
+                    Ok(()) => {
+                        if let Some(new_node) = c.replace_chat(node, account, saved, None, window, cx) {
+                            c.expect_switch(new_node, from, to, session_id, cx);
+                        }
+                    }
                     Err(error) => c.warn(format!("Couldn't move the chat to the other account: {error}"), cx),
                 })
             })
@@ -365,6 +406,67 @@ impl CanvasView {
             .log_err();
         })
         .detach();
+    }
+
+    fn expect_switch(&mut self, node: NodeId, from: SharedString, to: SharedString, session_id: String, cx: &mut Context<Self>) {
+        let deadline = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SWITCH_DEADLINE).await;
+            this.update(cx, |c, cx| c.fail_switch(node, cx)).ok();
+        });
+        self.pending_switches.insert(node, PendingSwitch { from, to, session_id, _deadline: deadline });
+    }
+
+    fn fail_switch(&mut self, node: NodeId, cx: &mut Context<Self>) {
+        if let Some(switch) = self.pending_switches.remove(&node) {
+            self.warn(format!("The chat didn't resume on “{}”", switch.to), cx);
+        }
+    }
+
+    /// Account da cui la chat e' appena arrivata: il titolo mostra «da → a».
+    pub(crate) fn switched_from(&self, node: NodeId) -> Option<&SharedString> {
+        self.recent_switches.get(&node).map(|(from, _)| from)
+    }
+
+    pub(super) fn switch_sessions_changed(&mut self, cx: &mut Context<Self>) {
+        if self.pending_switches.is_empty() {
+            return;
+        }
+        let Some(store) = superzed_sessions::SessionStore::global(cx) else {
+            return;
+        };
+        let store = store.read(cx);
+        let outcomes: Vec<(NodeId, SwitchOutcome)> = self
+            .pending_switches
+            .iter()
+            .map(|(node, switch)| {
+                // finche' il PTY parte la chiave e' solo in `pending_sessions`
+                let key = self.session_key(*node).or_else(|| self.pending_sessions.get(node).map(String::as_str));
+                let session = key.and_then(|key| store.get(key));
+                (*node, switch_outcome(&switch.session_id, session))
+            })
+            .collect();
+        for (node, outcome) in outcomes {
+            match outcome {
+                SwitchOutcome::Waiting => {}
+                SwitchOutcome::Failed => self.fail_switch(node, cx),
+                SwitchOutcome::Confirmed => {
+                    let Some(switch) = self.pending_switches.remove(&node) else {
+                        continue;
+                    };
+                    self.notice(format!("Chat moved from “{}” to “{}”", switch.from, switch.to), cx);
+                    let clear = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(SWITCH_SHOWN).await;
+                        this.update(cx, |c, cx| {
+                            c.recent_switches.remove(&node);
+                            cx.notify();
+                        })
+                        .ok();
+                    });
+                    self.recent_switches.insert(node, (switch.from, clear));
+                    cx.notify();
+                }
+            }
+        }
     }
 
     pub(super) fn handoff_sessions_changed(&mut self, cx: &mut Context<Self>) {
@@ -515,6 +617,17 @@ mod tests {
         assert_eq!(handoff_step(Switch, false, true, false), Transfer);
         assert_eq!(handoff_step(Switch, true, false, true), SameAccount);
         assert_eq!(handoff_step(Switch, true, true, false), SameAccount);
+    }
+
+    #[test]
+    fn switch_outcome_waits_for_the_resumed_chat_to_speak() {
+        let mut session = superzed_sessions::Session::new("alice".into(), Some("abc".into()));
+        assert_eq!(switch_outcome("abc", None), SwitchOutcome::Waiting);
+        assert_eq!(switch_outcome("abc", Some(&session)), SwitchOutcome::Waiting);
+        session.transcript = Some("/accounts/b/projects/-repo/abc.jsonl".into());
+        assert_eq!(switch_outcome("abc", Some(&session)), SwitchOutcome::Confirmed);
+        session.session_id = Some("other".into());
+        assert_eq!(switch_outcome("abc", Some(&session)), SwitchOutcome::Failed);
     }
 
     #[test]

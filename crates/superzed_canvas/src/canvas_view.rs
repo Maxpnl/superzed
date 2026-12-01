@@ -207,6 +207,7 @@ pub struct CanvasView {
     last_state: Option<SuperzedProjectState>,
     node_subscriptions: HashMap<NodeId, Subscription>,
     last_warning: Option<String>,
+    last_notice: Option<String>,
     /// Nodi terminale, in aggiunta a `contents` (che li vede solo come `dyn NodeContent`).
     terminals: HashMap<NodeId, (Entity<TerminalView>, Entity<Terminal>)>,
     /// Chiave di sessione claude dei nodi che ne hanno una (Task 6, 2a).
@@ -287,6 +288,11 @@ pub struct CanvasView {
     pub(crate) commit_closes: HashMap<NodeId, commit_close::CommitClose>,
     /// Chat a cui e' stato chiesto il documento di handoff (`handoff`).
     pub(crate) handoffs: HashMap<NodeId, handoff::Handoff>,
+    /// Chat spostate su un altro account in attesa che il claude nuovo confermi la
+    /// conversazione (chiave: il nodo nuovo).
+    pub(crate) pending_switches: HashMap<NodeId, handoff::PendingSwitch>,
+    /// Chat appena spostate: l'account di partenza resta nel titolo finche' il task non lo toglie.
+    pub(crate) recent_switches: HashMap<NodeId, (SharedString, Task<()>)>,
     /// Lancia `git status` per il controllo finale di `commit_close` (finto nei test).
     pub(crate) git_runner: Arc<dyn superzed_sources::runner::Runner>,
 }
@@ -327,6 +333,7 @@ impl CanvasView {
             last_state: None,
             node_subscriptions: HashMap::default(),
             last_warning: None,
+            last_notice: None,
             terminals: HashMap::default(),
             sessions: HashMap::default(),
             pending_sessions: HashMap::default(),
@@ -360,6 +367,8 @@ impl CanvasView {
             dropping: false,
             commit_closes: HashMap::default(),
             handoffs: HashMap::default(),
+            pending_switches: HashMap::default(),
+            recent_switches: HashMap::default(),
             git_runner: Arc::new(superzed_sources::runner::ProcessRunner),
         };
         // superzed: scheduler delle automazioni
@@ -420,6 +429,7 @@ impl CanvasView {
                 // una chat con commit chiesto interrotta o uscita: niente chiusura
                 this.commit_close_sessions_changed(cx);
                 this.handoff_sessions_changed(cx);
+                this.switch_sessions_changed(cx);
                 let attention = this.attention(cx);
                 if this.last_attention != attention {
                     this.last_attention = attention;
@@ -572,6 +582,8 @@ impl CanvasView {
             self.remove_automation(*id, cx);
             self.commit_closes.remove(id);
             self.handoffs.remove(id);
+            self.pending_switches.remove(id);
+            self.recent_switches.remove(id);
         }
         if !self.model.remove(ids).is_empty() {
             self.nodes_changed(cx);
@@ -1167,6 +1179,8 @@ impl CanvasView {
             self.remove_automation(*id, cx);
             self.commit_closes.remove(id);
             self.handoffs.remove(id);
+            self.pending_switches.remove(id);
+            self.recent_switches.remove(id);
         }
         if !self.model.remove(ids).is_empty() {
             self.nodes_changed(cx);
@@ -2636,6 +2650,7 @@ impl CanvasView {
             // l'etichetta dell'account solo se c'e' da scegliere (piu' di un account)
             let many_accounts = superzed_accounts::AccountStore::global(cx)
                 .is_some_and(|store| store.read(cx).accounts().len() > 1);
+            let switched_from = self.switched_from(NodeId(id)).cloned();
             let meta = session.as_ref().map(|s| {
                 h_flex()
                     .min_w_0()
@@ -2643,16 +2658,15 @@ impl CanvasView {
                     .gap(rems(0.5))
                     .children(ctx_label(s))
                     .when(many_accounts, |d| {
+                        let (account, color) = match &switched_from {
+                            Some(from) => (format!("{from} → {}", s.account), Color::Accent),
+                            None => (s.account.clone(), Color::Muted),
+                        };
                         d.child(
                             div()
                                 .min_w_0()
                                 .debug_selector(move || format!("superzed-node-account-{id}"))
-                                .child(
-                                    Label::new(s.account.clone())
-                                        .size(LabelSize::Default)
-                                        .color(Color::Muted)
-                                        .truncate(),
-                                ),
+                                .child(Label::new(account).size(LabelSize::Default).color(color).truncate()),
                         )
                     })
             });
@@ -3456,6 +3470,16 @@ impl CanvasView {
         }
     }
 
+    fn notice(&mut self, message: String, cx: &mut Context<Self>) {
+        log::info!("superzed: {message}");
+        self.last_notice = Some(message.clone());
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |ws, cx| {
+                ws.show_toast(Toast::new(NotificationId::unique::<CanvasView>(), message), cx)
+            });
+        }
+    }
+
     pub fn is_loaded(&self) -> bool {
         self.persist.as_ref().is_some_and(|p| p.loaded)
     }
@@ -3466,6 +3490,10 @@ impl CanvasView {
 
     pub fn last_warning(&self) -> Option<&str> {
         self.last_warning.as_deref()
+    }
+
+    pub fn last_notice(&self) -> Option<&str> {
+        self.last_notice.as_deref()
     }
 
     pub fn snapshot(&self, cx: &App) -> ProjectFile {
@@ -6042,6 +6070,137 @@ mod tests {
         redraw(cx);
         assert!(cx.debug_bounds(leak(format!("superzed-node-account-{}", id.0))).is_some());
         assert_eq!(canvas.read_with(cx, |c, cx| c.node_account_text(id, cx)).as_deref(), Some("lavoro"), "nel titolo l'etichetta");
+        close_all(&canvas, cx);
+    }
+
+    // Switch account: una chat su a1 con la conversazione `abc` spostata su a2. Restituisce
+    // il nodo nuovo, la sua chiave di sessione e il transcript copiato nella config dir di a2.
+    async fn switched_chat(
+        cx: &mut TestAppContext,
+        dir: &Path,
+    ) -> (Entity<CanvasView>, NodeId, String, PathBuf, &'static mut VisualTestContext) {
+        cx.executor().allow_parking();
+        let (_ws, canvas, _fs, cx) = workspace_with_repo(cx, json!({})).await;
+        with_accounts(cx, dir, &[(10., 10.), (10., 10.), (10., 10.)]);
+        let transcript = dir.join("cfg-a1/projects/-repo/abc.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(&transcript, "{}").unwrap();
+        canvas.update_in(cx, |c, window, cx| {
+            c.test_claude_pty = Some(zsh_spec());
+            c.new_claude_with_account("a1".into(), false, window, cx);
+        });
+        cx.run_until_parked();
+        let old_node = canvas.read_with(cx, |c, _| *c.terminals.keys().next().unwrap());
+        let old_key = canvas.read_with(cx, |c, _| c.session_key(old_node).unwrap().to_string());
+        store(cx).update(cx, |s, cx| {
+            s.apply(hook(&old_key, json!({"hook_event_name": "SessionStart", "session_id": "abc", "transcript_path": transcript})), cx)
+        });
+        cx.run_until_parked();
+        canvas.update_in(cx, |c, window, cx| c.start_handoff(old_node, "a2".into(), handoff::HandoffMode::Switch, window, cx));
+        cx.run_until_parked();
+        let target = dir.join("cfg-a2/projects/-repo/abc.jsonl");
+        assert!(target.is_file(), "transcript copiato nella config dir di a2");
+        let new_node = canvas.read_with(cx, |c, _| {
+            assert!(c.model.frame(old_node).is_none(), "la chat vecchia non c'e' piu'");
+            assert_eq!(c.terminals.len(), 1);
+            *c.terminals.keys().next().unwrap()
+        });
+        let new_key = canvas.read_with(cx, |c, _| c.session_key(new_node).unwrap().to_string());
+        let session = store(cx).read_with(cx, |s, _| s.get(&new_key).cloned().unwrap());
+        assert_eq!((session.account_id.as_str(), session.session_id.as_deref()), ("a2", Some("abc")), "riprende abc su a2");
+        (canvas, new_node, new_key, target, cx)
+    }
+
+    #[gpui::test]
+    async fn a_switch_is_announced_only_when_the_resumed_chat_confirms(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, new_node, new_key, target, cx) = switched_chat(cx, dir.path()).await;
+        // la chat nuova e' registrata con l'id atteso ma claude non ha ancora parlato
+        assert!(canvas.read_with(cx, |c, _| c.last_notice().is_none()));
+        assert!(canvas.read_with(cx, |c, _| c.switched_from(new_node).is_none()));
+        // il claude nuovo parla: hook con lo stesso id e il transcript
+        store(cx).update(cx, |s, cx| {
+            s.apply(hook(&new_key, json!({"hook_event_name": "SessionStart", "session_id": "abc", "transcript_path": target})), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            canvas.read_with(cx, |c, _| c.last_notice().map(str::to_string)).as_deref(),
+            Some("Chat moved from “a1” to “a2”")
+        );
+        assert_eq!(canvas.read_with(cx, |c, _| c.switched_from(new_node).cloned()).as_deref(), Some("a1"));
+        assert_eq!(canvas.read_with(cx, |c, _| c.last_warning.clone()), None);
+        cx.executor().advance_clock(std::time::Duration::from_secs(11));
+        cx.run_until_parked();
+        assert!(canvas.read_with(cx, |c, _| c.switched_from(new_node).is_none()), "dopo 10 secondi l'etichetta torna normale");
+        assert_eq!(canvas.read_with(cx, |c, _| c.last_warning.clone()), None, "confermato: nessun avviso alla scadenza");
+        close_all(&canvas, cx);
+    }
+
+    #[gpui::test]
+    async fn a_switch_that_never_confirms_warns_after_30_seconds(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, _new_node, _new_key, _target, cx) = switched_chat(cx, dir.path()).await;
+        cx.executor().advance_clock(std::time::Duration::from_secs(29));
+        cx.run_until_parked();
+        assert_eq!(canvas.read_with(cx, |c, _| c.last_warning.clone()), None, "prima dei 30 secondi si aspetta");
+        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(
+            canvas.read_with(cx, |c, _| c.last_warning().map(str::to_string)).as_deref(),
+            Some("The chat didn't resume on “a2”")
+        );
+        assert!(canvas.read_with(cx, |c, _| c.last_notice().is_none()));
+        close_all(&canvas, cx);
+    }
+
+    #[gpui::test]
+    async fn closing_the_new_chat_drops_the_pending_switch(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, new_node, _new_key, _target, cx) = switched_chat(cx, dir.path()).await;
+        canvas.update(cx, |c, cx| c.remove_nodes(&[new_node], cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_secs(31));
+        cx.run_until_parked();
+        assert_eq!(canvas.read_with(cx, |c, _| c.last_warning.clone()), None);
+        assert!(canvas.read_with(cx, |c, _| c.last_notice().is_none()));
+    }
+
+    // a → b, poi b → c prima che finiscano i 10 secondi: l'etichetta e' «b → c» e il timer
+    // del primo spostamento non la toglie prima del tempo.
+    #[gpui::test]
+    async fn a_second_switch_shows_the_latest_move_for_its_own_10_seconds(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, second_node, second_key, second_target, cx) = switched_chat(cx, dir.path()).await;
+        store(cx).update(cx, |s, cx| {
+            s.apply(hook(&second_key, json!({"hook_event_name": "SessionStart", "session_id": "abc", "transcript_path": second_target})), cx)
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        canvas.update_in(cx, |c, window, cx| c.start_handoff(second_node, "a3".into(), handoff::HandoffMode::Switch, window, cx));
+        cx.run_until_parked();
+        let third_target = dir.path().join("cfg-a3/projects/-repo/abc.jsonl");
+        assert!(third_target.is_file(), "transcript copiato nella config dir di a3");
+        let third_node = canvas.read_with(cx, |c, _| *c.terminals.keys().next().unwrap());
+        assert_ne!(third_node, second_node);
+        let third_key = canvas.read_with(cx, |c, _| c.session_key(third_node).unwrap().to_string());
+        store(cx).update(cx, |s, cx| {
+            s.apply(hook(&third_key, json!({"hook_event_name": "SessionStart", "session_id": "abc", "transcript_path": third_target})), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            canvas.read_with(cx, |c, _| c.last_notice().map(str::to_string)).as_deref(),
+            Some("Chat moved from “a2” to “a3”")
+        );
+        assert_eq!(canvas.read_with(cx, |c, _| c.switched_from(third_node).cloned()).as_deref(), Some("a2"));
+        // 11 secondi dal primo spostamento, 6 dal secondo
+        cx.executor().advance_clock(std::time::Duration::from_secs(6));
+        cx.run_until_parked();
+        assert_eq!(canvas.read_with(cx, |c, _| c.switched_from(third_node).cloned()).as_deref(), Some("a2"));
+        cx.executor().advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        assert!(canvas.read_with(cx, |c, _| c.switched_from(third_node).is_none()));
+        assert_eq!(canvas.read_with(cx, |c, _| c.last_warning.clone()), None);
         close_all(&canvas, cx);
     }
 
