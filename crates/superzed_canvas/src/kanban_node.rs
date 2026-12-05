@@ -1,13 +1,15 @@
-//! Nodo kanban: lo sfondo delle chat claude agganciate, una colonna per fase.
-//! Le chat sono nodi del canvas disposti sopra di lui (`kanban_layout`); qui si
-//! disegnano solo le colonne con le intestazioni.
+//! Nodo kanban: lo sfondo delle chat claude agganciate, la colonna delle Automazioni e
+//! una colonna per fase. Le chat sono nodi del canvas disposti sopra di lui
+//! (`kanban_layout`); qui si disegnano le colonne con le intestazioni e, sopra ogni chat
+//! delle Automazioni, la sua fascia di controllo.
 use crate::canvas_view::CanvasView;
 use crate::canvas_view::TITLE_BAR_REMS;
-use crate::kanban_layout::{self, GAP};
+use crate::kanban_layout::{self, Column, GAP};
+use crate::model::DockKind;
 use crate::node::NodeContent;
 use gpui::{
-    AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, Render, Subscription, WeakEntity, Window, px,
+    AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
+    MouseButton, MouseDownEvent, Render, Subscription, WeakEntity, Window, px,
 };
 use superzed_sessions::Phase;
 use ui::{IconButton, IconName, IconSize, Label, LabelSize, prelude::*, utils::WithRemSize};
@@ -63,8 +65,8 @@ impl KanbanView {
     }
 
     /// Quante chat agganciate ci sono in ogni fase.
-    fn counts(&self, cx: &App) -> [usize; kanban_layout::COLUMNS] {
-        let mut counts = [0; kanban_layout::COLUMNS];
+    fn counts(&self, cx: &App) -> [usize; Phase::ALL.len()] {
+        let mut counts = [0; Phase::ALL.len()];
         if let Some(canvas) = self.canvas.upgrade() {
             for (_, phase) in canvas.read(cx).docked_chats(cx) {
                 if let Some(ix) = Phase::ALL.iter().position(|p| *p == phase) {
@@ -107,32 +109,80 @@ impl Render for KanbanView {
         let (header, lift) = if overhang { (header + 1., lift + 1.) } else { (header, lift) };
         // il testo dell'intestazione non scende sotto `KANBAN_HEADER_MIN_ZOOM`
         let header_rem = rem * self.zoom.max(KANBAN_HEADER_MIN_ZOOM);
-        let columns = Phase::ALL.into_iter().zip(counts).enumerate().map(|(ix, (phase, n))| {
-            // Nuove: pulsante + per una chat nuova gia' agganciata
-            let plus = (phase == Phase::New).then(|| {
-                let canvas = self.canvas.clone();
-                // il mouse-down non arriva all'intestazione (il suo doppio click zooma
-                // sulla colonna); un doppio click sul + apre una chat sola
-                div()
-                    .debug_selector(|| "superzed-kanban-new-chat".into())
-                    .flex_none()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        IconButton::new("superzed-kanban-new-chat", IconName::Plus)
-                            .icon_size(IconSize::Small)
-                            .tooltip(ui::Tooltip::text("New chat in the kanban"))
-                            .on_click(move |e, window, cx| {
-                                if e.click_count() > 1 {
-                                    return;
-                                }
-                                canvas.update(cx, |c, cx| c.new_claude_in_kanban(window, cx)).ok();
-                            }),
+        let (automations, bands) = self
+            .canvas
+            .upgrade()
+            .map(|canvas| {
+                let canvas = canvas.read(cx);
+                let origin = canvas.kanban_node().and_then(|kanban| canvas.model().frame(kanban)).map(|f| f.origin).unwrap_or_default();
+                // il contenuto del nodo parte sotto la sua barra del titolo
+                let title_bar = f32::from(rem) * TITLE_BAR_REMS * self.zoom;
+                let bands: Vec<AnyElement> = canvas
+                    .automation_rows(cx)
+                    .into_iter()
+                    .map(|row| crate::automations_node::band(&self.canvas, row, origin, self.zoom, title_bar, cx))
+                    .collect();
+                (canvas.dock_members(DockKind::Automations).len(), bands)
+            })
+            .unwrap_or_default();
+        let all_columns = std::iter::once((Column::Automations, automations))
+            .chain(Phase::ALL.into_iter().zip(counts).map(|(phase, n)| (Column::Phase(phase), n)));
+        let columns = all_columns.enumerate().map(|(ix, (column, n))| {
+            let (key, name) = match column {
+                Column::Automations => ("automations", "Automations"),
+                Column::Phase(phase) => (phase.as_str(), phase.label()),
+            };
+            // il mouse-down dei + non arriva all'intestazione (il suo doppio click zooma
+            // sulla colonna); un doppio click sul + apre una cosa sola
+            let plus = match column {
+                Column::Automations => {
+                    let canvas = self.canvas.clone();
+                    Some(
+                        div()
+                            .debug_selector(|| "superzed-automations-new".into())
+                            .flex_none()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                IconButton::new("superzed-automations-new", IconName::Plus)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(ui::Tooltip::text("New automation"))
+                                    .on_click(move |e, window, cx| {
+                                        if e.click_count() > 1 {
+                                            return;
+                                        }
+                                        canvas.update(cx, |c, cx| c.new_automation(window, cx)).ok();
+                                    }),
+                            ),
                     )
-            });
-            // colonna vuota: un invito a trascinarci una chat (Nuove ha gia' il +)
-            let empty = (n == 0 && phase != Phase::New).then(|| {
+                }
+                // Nuove: pulsante + per una chat nuova gia' agganciata
+                Column::Phase(Phase::New) => {
+                    let canvas = self.canvas.clone();
+                    Some(
+                        div()
+                            .debug_selector(|| "superzed-kanban-new-chat".into())
+                            .flex_none()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                IconButton::new("superzed-kanban-new-chat", IconName::Plus)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(ui::Tooltip::text("New chat in the kanban"))
+                                    .on_click(move |e, window, cx| {
+                                        if e.click_count() > 1 {
+                                            return;
+                                        }
+                                        canvas.update(cx, |c, cx| c.new_claude_in_kanban(window, cx)).ok();
+                                    }),
+                            ),
+                    )
+                }
+                Column::Phase(_) => None,
+            };
+            // colonna di fase vuota: un invito a trascinarci una chat (Nuove e le
+            // Automazioni hanno gia' il +)
+            let empty = (n == 0 && plus.is_none()).then(|| {
                 div()
-                    .debug_selector(move || format!("superzed-kanban-empty-{}", phase.as_str()))
+                    .debug_selector(move || format!("superzed-kanban-empty-{key}"))
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -145,9 +195,10 @@ impl Render for KanbanView {
                         ),
                     )
             });
-            let drop_target = drop_columns.contains(&phase).then(|| {
+            let droppable = matches!(column, Column::Phase(phase) if drop_columns.contains(&phase));
+            let drop_target = droppable.then(|| {
                 div()
-                    .debug_selector(move || format!("superzed-kanban-drop-{}", phase.as_str()))
+                    .debug_selector(move || format!("superzed-kanban-drop-{key}"))
                     .absolute()
                     .inset_0()
                     .bg(colors.drop_target_background)
@@ -155,7 +206,7 @@ impl Render for KanbanView {
                     .border_color(colors.drop_target_border)
             });
             v_flex()
-                .debug_selector(move || format!("superzed-kanban-col-{}", phase.as_str()))
+                .debug_selector(move || format!("superzed-kanban-col-{key}"))
                 .relative()
                 .flex_1()
                 .min_w(px(0.))
@@ -163,7 +214,7 @@ impl Render for KanbanView {
                 .when(ix > 0, |d| d.border_l_1().border_color(colors.border))
                 .child(
                     h_flex()
-                        .debug_selector(move || format!("superzed-kanban-header-{}", phase.as_str()))
+                        .debug_selector(move || format!("superzed-kanban-header-{key}"))
                         .flex_none()
                         .h(px(header))
                         // cresce verso l'alto, fuori dal riquadro: le card restano dove sono
@@ -177,7 +228,12 @@ impl Render for KanbanView {
                             let canvas = self.canvas.clone();
                             move |e: &MouseDownEvent, _, cx| {
                                 if e.click_count == 2 {
-                                    canvas.update(cx, |c, cx| c.zoom_to_kanban_column(phase, cx)).ok();
+                                    canvas
+                                        .update(cx, |c, cx| match column {
+                                            Column::Automations => c.zoom_to_automations_column(cx),
+                                            Column::Phase(phase) => c.zoom_to_kanban_column(phase, cx),
+                                        })
+                                        .ok();
                                 }
                             }
                         })
@@ -191,13 +247,13 @@ impl Render for KanbanView {
                                 .px_2()
                                 .gap_1()
                                 // nome troncato, conteggio mai tagliato
-                                .child(div().min_w_0().debug_selector(move || format!("superzed-kanban-name-{}", phase.as_str())).child(
-                                    Label::new(phase.label()).size(LabelSize::Large).weight(FontWeight::BOLD).truncate(),
+                                .child(div().min_w_0().debug_selector(move || format!("superzed-kanban-name-{key}")).child(
+                                    Label::new(name).size(LabelSize::Large).weight(FontWeight::BOLD).truncate(),
                                 ))
                                 .child(
                                     div()
                                         .flex_none()
-                                        .debug_selector(move || format!("superzed-kanban-count-{}", phase.as_str()))
+                                        .debug_selector(move || format!("superzed-kanban-count-{key}"))
                                         .child(Label::new(n.to_string()).size(LabelSize::Large).color(Color::Muted)),
                                 )
                                 .children(plus),
@@ -210,9 +266,11 @@ impl Render for KanbanView {
             h_flex()
                 .key_context("Kanban")
                 .track_focus(&self.focus)
+                .relative()
                 .size_full()
                 .bg(colors.panel_background)
-                .children(columns),
+                .children(columns)
+                .children(bands),
         )
     }
 }

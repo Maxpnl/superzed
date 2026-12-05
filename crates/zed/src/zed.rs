@@ -8443,12 +8443,11 @@ mod tests {
             ("cmd-alt-right", "superzed::FocusNextArea"),
             ("cmd-alt-left", "superzed::FocusPreviousArea"),
         ];
-        let stacks: [&[&str]; 6] = [
+        let stacks: [&[&str]; 5] = [
             &["Workspace", "Canvas", "Terminal"],
             &["Workspace", "Canvas", "KanbanChat", "Terminal"],
             &["Workspace", "Canvas CanvasFocused"],
             &["Workspace", "Canvas", "Kanban"],
-            &["Workspace", "Canvas", "Automations"],
             &["Workspace", "Canvas", "SuperzedSourcePanel"],
         ];
         for stack in stacks {
@@ -8483,17 +8482,16 @@ mod tests {
         assert_eq!(superzed_resolve(cx, "cmd-alt-left", &pane_editor).as_deref(), Some("pane::ActivatePreviousItem"));
     }
 
-    // superzed: con il focus in uno dei quattro pannelli della sidebar (Sessioni, Fonti,
-    // Notifiche, Ricerca) cmd-alt-destra/sinistra risolvono comunque al cambio area (il
+    // superzed: con il focus in uno dei tre pannelli della sidebar (Sessioni, Fonti,
+    // Ricerca) cmd-alt-destra/sinistra risolvono comunque al cambio area (il
     // gestore lato workspace inoltra al canvas del progetto attivo); cmd-frecce restano
     // senza binding nuovo li' (nessun cambio di comportamento oltre al task).
     #[gpui::test]
     fn test_superzed_focus_area_keys_resolve_from_sidebar_panels(cx: &mut TestAppContext) {
         superzed_keymap_test(cx);
-        let panels: [&[&str]; 4] = [
+        let panels: [&[&str]; 3] = [
             &["Workspace", "SuperzedSessions"],
             &["Workspace", "SuperzedSources"],
-            &["Workspace", "SuperzedNotifications"],
             &["Workspace", "SuperzedSearch"],
         ];
         for stack in panels {

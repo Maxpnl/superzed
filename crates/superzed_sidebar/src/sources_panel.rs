@@ -1,4 +1,4 @@
-//! Vista Fonti (cmd-6): connessioni globali (GitHub, HyperDX, Zabbix, ClickHouse, tunnel
+//! Vista Fonti (cmd-5): connessioni globali (GitHub, HyperDX, Zabbix, ClickHouse, tunnel
 //! SSH) con lo stato dei tunnel (apri/chiudi a mano), aggiunta, modifica ed eliminazione,
 //! e la spunta "usata da questo progetto" (project.json → `sources`).
 use crate::connection_form::open_connection_form;

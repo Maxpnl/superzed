@@ -10,16 +10,6 @@ pub const TICK: Duration = Duration::from_secs(30);
 /// Tempo massimo di attesa perche' una chat occupata si liberi prima di rinunciare.
 pub const CLEAR_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Istruzioni fisse aggiunte in coda al prompt dell'utente: come notificare i
-/// problemi trovati (canale `superzed-notify`).
-pub const NOTIFY_INSTRUCTIONS: &str = "Al termine, per ogni problema trovato esegui `superzed-notify` (se non e' nel PATH: \"$SUPERZED_NOTIFY\") passando su stdin un JSON `{\"severity\": \"nota|info|avviso|errore|critico\", \"title\": \"…\", \"summary\": \"…\", \"details\": \"markdown con stacktrace, log rilevanti, file e righe, passi per riprodurre\", \"suggested_prompt\": \"…\"}`, una chiamata per problema. Se non trovi problemi non notificare nulla.";
-
-/// Prompt effettivo mandato alla sessione claude: quello dell'utente piu' le
-/// istruzioni di notifica.
-pub fn full_prompt(user: &str) -> String {
-    format!("{}\n\n{NOTIFY_INSTRUCTIONS}", user.trim())
-}
-
 /// Il prompt come bracketed paste (`ESC[200~ … ESC[201~`), sempre: si scrive solo in un
 /// claude vivo, che lo accetta, e la modalita' nella cache del terminale puo' essere
 /// vecchia (terminale mai disegnato). Gli a capo restano; un ESC dentro chiuderebbe il
@@ -32,7 +22,6 @@ pub fn bracketed_paste(text: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Ok,
-    Notified(u32),
     Failed,
     SkippedBusy,
 }
@@ -41,8 +30,6 @@ impl Outcome {
     pub fn label(&self) -> String {
         match self {
             Outcome::Ok => "succeeded".to_string(),
-            Outcome::Notified(1) => "1 notification".to_string(),
-            Outcome::Notified(n) => format!("{n} notifications"),
             Outcome::Failed => "failed".to_string(),
             Outcome::SkippedBusy => "skipped (busy)".to_string(),
         }
@@ -51,7 +38,6 @@ impl Outcome {
     fn to_wire(self) -> String {
         match self {
             Outcome::Ok => "ok".to_string(),
-            Outcome::Notified(n) => format!("notified:{n}"),
             Outcome::Failed => "failed".to_string(),
             Outcome::SkippedBusy => "skipped_busy".to_string(),
         }
@@ -62,7 +48,9 @@ impl Outcome {
             "ok" => Some(Outcome::Ok),
             "failed" => Some(Outcome::Failed),
             "skipped_busy" => Some(Outcome::SkippedBusy),
-            _ => s.strip_prefix("notified:").and_then(|n| n.parse().ok()).map(Outcome::Notified),
+            // esito salvato quando le automazioni contavano le notifiche: il giro era riuscito
+            _ if s.starts_with("notified:") => Some(Outcome::Ok),
+            _ => None,
         }
     }
 }
@@ -263,10 +251,10 @@ mod tests {
     fn definition_round_trips_in_node_data() {
         let mut d = def("4h");
         d.last_run = Some(t(10, 0));
-        d.last_outcome = Some(Outcome::Notified(3));
+        d.last_outcome = Some(Outcome::Failed);
         let data = data_with_automation(json!({"session_id": "s", "phase": "new"}), Some(&d));
         assert_eq!(data["session_id"], "s");
-        assert_eq!(data["automation"]["last_outcome"], "notified:3");
+        assert_eq!(data["automation"]["last_outcome"], "failed");
         assert_eq!(data["automation"]["catch_up"], true);
         assert_eq!(automation_from_data(&data), Some(d.clone()));
         assert_eq!(data_with_automation(serde_json::Value::Null, Some(&d))["automation"]["name"], "Log");
@@ -316,21 +304,12 @@ mod tests {
 
     #[test]
     fn outcomes() {
-        for (o, s) in [(Outcome::Ok, "ok"), (Outcome::Notified(2), "notified:2"), (Outcome::Failed, "failed"), (Outcome::SkippedBusy, "skipped_busy")] {
+        for (o, s) in [(Outcome::Ok, "ok"), (Outcome::Failed, "failed"), (Outcome::SkippedBusy, "skipped_busy")] {
             assert_eq!(serde_json::to_value(&o).unwrap(), json!(s));
             assert_eq!(serde_json::from_value::<Outcome>(json!(s)).unwrap(), o);
         }
-        assert_eq!(Outcome::Notified(2).label(), "2 notifications");
-        assert_eq!(Outcome::Notified(1).label(), "1 notification");
+        assert_eq!(serde_json::from_value::<Outcome>(json!("notified:2")).unwrap(), Outcome::Ok, "esito di una versione precedente");
         assert_eq!(Outcome::SkippedBusy.label(), "skipped (busy)");
-    }
-
-    #[test]
-    fn full_prompt_appends_the_notify_instructions() {
-        let p = full_prompt("Leggi i log");
-        assert!(p.starts_with("Leggi i log\n\n"));
-        assert!(p.ends_with(NOTIFY_INSTRUCTIONS));
-        assert!(NOTIFY_INSTRUCTIONS.contains("superzed-notify") && NOTIFY_INSTRUCTIONS.contains("$SUPERZED_NOTIFY"));
     }
 
     #[test]

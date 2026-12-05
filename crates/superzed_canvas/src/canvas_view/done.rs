@@ -2,10 +2,11 @@
 //! riceve (solo se claude e' vivo e libero: la regola delle automazioni) il prompt che
 //! chiede il report; se la chat non puo' riceverlo, resta occupata oltre `REPORT_WAIT` o il
 //! file non arriva valido, il report lo fa `claude -p` sul transcript. Fatto arrivato da
-//! solo (hook) non scrive mai nella chat: subito `claude -p`. Report pronto → notifica con
-//! «Rivedi» → anteprima → «Scrivi su GitHub», che scrive in un task dell'app (sopravvive al
-//! canvas) salvando l'esito dopo ogni voce. Un report valido gia' presente (rientro in
-//! Fatto) non si rifa': si ripropone la notifica, o si dice che e' gia' tutto scritto.
+//! solo (hook) non scrive mai nella chat: subito `claude -p`. Report pronto → stato nella
+//! barra del titolo della chat, che apre l'anteprima → «Scrivi su GitHub», che scrive in un
+//! task dell'app (sopravvive al canvas) salvando l'esito dopo ogni voce. Un report valido
+//! gia' presente (rientro in Fatto) non si rifa': torna lo stato "report pronto", o si dice
+//! che e' gia' tutto scritto.
 use super::*;
 use crate::automation::Readiness;
 use collections::HashSet;
@@ -13,7 +14,6 @@ use gpui::Global;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use superzed_done::{Action, DoneEnv, Preview, Report, RunResult, WriteRun};
-use superzed_notifications::{NewNotification, NotificationAction, NotificationFilter, NotificationState, NotificationStore, Severity};
 use superzed_sources::Runner;
 use superzed_sources::github::PmConfig;
 
@@ -84,7 +84,6 @@ pub(crate) struct WriteJob {
     /// Il report dell'anteprima (la sua copia finisce nell'esito alla prima scrittura).
     report: Report,
     previous: RunResult,
-    project_root: Option<PathBuf>,
 }
 
 /// Scritture su GitHub in corso in tutta l'app, per (root del progetto, id di sessione):
@@ -165,70 +164,6 @@ fn idle_polls() -> u32 {
     (IDLE_GRACE.as_millis() / REPORT_POLL.as_millis()) as u32
 }
 
-pub(crate) fn review_action(session_id: &str) -> NotificationAction {
-    NotificationAction { kind: superzed_done::REVIEW_ACTION.into(), label: "Review".into(), arg: session_id.into() }
-}
-
-/// L'azione «Review» della sessione, riconosciuta da tipo e argomento (mai dall'etichetta:
-/// le notifiche salvate prima dell'interfaccia in inglese hanno «Rivedi»).
-pub(crate) fn is_review_of(action: Option<&NotificationAction>, session_id: &str) -> bool {
-    action.is_some_and(|a| a.kind == superzed_done::REVIEW_ACTION && a.arg == session_id)
-}
-
-/// Notifica della pipeline (sorgente "Fatto → GitHub").
-fn notify_done(
-    project_root: Option<PathBuf>,
-    severity: Severity,
-    title: String,
-    summary: String,
-    details: Option<String>,
-    action: Option<NotificationAction>,
-    cx: &mut App,
-) {
-    let Some(store) = NotificationStore::global(cx) else {
-        return;
-    };
-    let n = NewNotification {
-        severity,
-        title,
-        summary,
-        details,
-        suggested_prompt: None,
-        project_root,
-        source: superzed_done::NOTIFICATION_SOURCE.into(),
-    };
-    store.update(cx, |s, cx| {
-        match action {
-            Some(a) => s.add_with_action(n, a, cx),
-            None => s.add(n, cx),
-        };
-    });
-}
-
-/// Scritto tutto: le notifiche «Rivedi» ancora nuove della sessione (report pronto, voci
-/// non scritte) passano a prese in carico.
-fn take_review_notifications(session_id: &str, cx: &mut App) {
-    let Some(store) = NotificationStore::global(cx) else {
-        return;
-    };
-    let ids: Vec<String> = store
-        .read(cx)
-        .list(&NotificationFilter { include_archived: true, ..Default::default() })
-        .into_iter()
-        .filter(|n| n.state == NotificationState::New && is_review_of(n.action.as_ref(), session_id))
-        .map(|n| n.id)
-        .collect();
-    store.update(cx, |s, cx| {
-        for id in &ids {
-            s.set_state(id, NotificationState::Taken, cx);
-        }
-    });
-}
-
-fn items_written(n: usize) -> String {
-    if n == 1 { "1 item written".to_string() } else { format!("{n} items written") }
-}
-
 /// Scrittura su GitHub in un task dell'app, non del canvas: chiudere il canvas (o la
 /// finestra) a meta' non la interrompe, e l'esito si salva comunque dopo ogni voce.
 fn spawn_done_write(
@@ -255,28 +190,23 @@ fn spawn_done_write(
     .detach();
 }
 
-/// Notifica dell'esito (le voci scritte da questa scrittura), stato nella chat e pannelli
-/// GitHub ricaricati se il canvas c'e' ancora. Le voci fallite hanno etichette leggibili
-/// (`sent`: le azioni di questa scrittura, con i testi modificati).
+/// Esito nello stato della chat e pannelli GitHub ricaricati, se il canvas c'e' ancora; le
+/// voci fallite vanno anche nel log, con etichette leggibili (`sent`: le azioni di questa
+/// scrittura, con i testi modificati).
 fn done_written(canvas: WeakEntity<CanvasView>, job: WriteJob, sent: &[Action], run: WriteRun, cx: &mut App) {
-    let WriteJob { session_id, chat_title, project_root, report, .. } = job;
+    let WriteJob { session_id, chat_title, report, .. } = job;
     let failed = run.result.failed();
-    let (severity, title, mut summary, action) = if failed.is_empty() {
-        let now = run.reports.iter().filter(|r| r.result.is_ok()).count();
-        (Severity::Info, format!("GitHub updated: {chat_title}"), items_written(now), None)
+    let status = if failed.is_empty() {
+        STATUS_WRITTEN.to_string()
     } else {
         let what = if failed.len() == 1 { "1 item not written".to_string() } else { format!("{} items not written", failed.len()) };
         let lines: Vec<String> = failed.iter().map(|(k, e)| format!("{}: {e}", superzed_done::item_label(k, sent, &report))).collect();
-        (Severity::Error, format!("GitHub: {what} ({chat_title})"), lines.join("\n"), Some(review_action(&session_id)))
+        log::warn!("superzed done: {what} ({chat_title}): {}", lines.join("; "));
+        format!("GitHub: {what} ({chat_title})\n{}", lines.join("\n"))
     };
     if let Some(e) = &run.save_error {
-        summary.push_str(&format!("\nOutcome not saved: {e}"));
+        log::warn!("superzed done: outcome not saved ({chat_title}): {e}");
     }
-    if failed.is_empty() {
-        take_review_notifications(&session_id, cx);
-    }
-    let status = if failed.is_empty() { STATUS_WRITTEN.to_string() } else { title.clone() };
-    notify_done(project_root, severity, title, summary, None, action, cx);
     canvas
         .update(cx, |c, cx| {
             if let Some(node) = c.node_for_session(&session_id, cx) {
@@ -335,30 +265,6 @@ impl CanvasView {
         node.and_then(|n| self.model.frame(n)).map(|f| self.node_title(f, cx)).unwrap_or_else(|| "closed chat".to_string())
     }
 
-    pub(crate) fn done_notify(
-        &self,
-        severity: Severity,
-        title: String,
-        summary: String,
-        details: Option<String>,
-        action: Option<NotificationAction>,
-        cx: &mut Context<Self>,
-    ) {
-        notify_done(self.project_root_path(cx), severity, title, summary, details, action, cx);
-    }
-
-    /// C'e' gia' una notifica «Rivedi» ancora nuova per la sessione.
-    fn review_pending(&self, session_id: &str, cx: &App) -> bool {
-        let Some(store) = NotificationStore::global(cx) else {
-            return false;
-        };
-        store
-            .read(cx)
-            .list(&NotificationFilter { include_archived: true, ..Default::default() })
-            .iter()
-            .any(|n| n.state == NotificationState::New && is_review_of(n.action.as_ref(), session_id))
-    }
-
     /// `PhaseChanged`: una chat del kanban entrata in Fatto avvia la pipeline; uscita da
     /// Fatto (o dal kanban) la ferma e toglie lo stato.
     pub(crate) fn done_phase_changed(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -391,8 +297,8 @@ impl CanvasView {
         self.start_done(node, false, cx);
     }
 
-    /// Un report valido gia' salvato (con il suo esito) si tiene: solo la notifica, o lo
-    /// stato "già scritto" se su GitHub c'e' gia' tutto. Se no il report si chiede nel PTY
+    /// Un report valido gia' salvato (con il suo esito) si tiene: stato "report pronto", o
+    /// "già scritto" se su GitHub c'e' gia' tutto. Se no il report si chiede nel PTY
     /// se claude e' libero, dopo se e' occupato o sta partendo, subito con `claude -p` se
     /// non c'e' o se Fatto e' arrivato da solo (`automatic`: mai nella chat, dove l'utente
     /// o claude stanno lavorando). Una pipeline gia' in corso non riparte.
@@ -412,7 +318,7 @@ impl CanvasView {
             if superzed_done::fully_written(&source.report, &source.previous) {
                 self.set_done_status(node, STATUS_ALREADY_WRITTEN, cx);
             } else {
-                self.raise_review(node, &source.report, cx);
+                self.set_done_status(node, STATUS_READY, cx);
             }
             return;
         }
@@ -600,7 +506,7 @@ impl CanvasView {
         self.set_done_status(node, STATUS_HEADLESS, cx);
     }
 
-    /// Report valido: salvato (se viene da `claude -p`), notifica con «Rivedi».
+    /// Report valido: salvato (se viene da `claude -p`), stato "report pronto".
     fn done_report_ready(&mut self, node: NodeId, report: Report, save: bool, cx: &mut Context<Self>) {
         let Some(run) = self.done_pipeline.runs.remove(&node) else {
             return;
@@ -609,40 +515,12 @@ impl CanvasView {
             self.done_failed(node, e, cx);
             return;
         }
-        self.raise_review(node, &report, cx);
-    }
-
-    /// Stato "report pronto" e notifica con «Rivedi», se non ce n'e' gia' una nuova per la
-    /// stessa sessione.
-    fn raise_review(&mut self, node: NodeId, report: &Report, cx: &mut Context<Self>) {
         self.set_done_status(node, STATUS_READY, cx);
-        if self.review_pending(&report.session_id, cx) {
-            return;
-        }
-        let title = self.chat_title_of(Some(node), cx);
-        self.done_notify(
-            Severity::Info,
-            format!("Report ready: {title}"),
-            superzed_done::report_summary(report),
-            Some(superzed_done::report_markdown(report)),
-            Some(review_action(&report.session_id)),
-            cx,
-        );
     }
 
     fn done_failed(&mut self, node: NodeId, error: String, cx: &mut Context<Self>) {
-        let title = self.chat_title_of(Some(node), cx);
+        log::warn!("superzed done: report failed ({}): {error}", self.chat_title_of(Some(node), cx));
         self.set_done_status(node, report_failed_status(&error), cx);
-        self.done_notify(Severity::Error, format!("Report failed: {title}"), error, None, None, cx);
-    }
-
-    /// Azione di una notifica interna («Rivedi» della pipeline).
-    pub fn open_notification_action(&mut self, action: &NotificationAction, window: &mut Window, cx: &mut Context<Self>) {
-        if action.kind == superzed_done::REVIEW_ACTION {
-            self.open_done_review(&action.arg, window, cx);
-        } else {
-            self.warn(format!("Action “{}” not handled by this version of superzed", action.kind), cx);
-        }
     }
 
     /// Voce "GitHub…" del menu di una chat in Fatto: l'anteprima se il report c'e', se no lo chiede.
@@ -657,7 +535,7 @@ impl CanvasView {
             self.open_done_review(&session_id, window, cx);
         } else {
             self.start_done_pipeline(node, cx);
-            self.warn("Report in progress: a notification arrives when it is ready".into(), cx);
+            self.warn("Report in progress: the chat title bar shows when it is ready".into(), cx);
         }
     }
 
@@ -704,7 +582,6 @@ impl CanvasView {
             cfg,
             report: source.report,
             previous: source.previous,
-            project_root: self.project_root_path(cx),
         };
         let warning = source.warning;
         workspace.update(cx, |ws, cx| {
@@ -775,7 +652,6 @@ pub(crate) mod tests {
     use gpui::{TestAppContext, VisualTestContext};
     use serde_json::json;
     use superzed_done::test_support::{REPORT_JSON, SID, claude_output, write_git_origin, write_runner};
-    use superzed_notifications::{Notification, NotificationFilter};
     use superzed_sessions::Phase;
     use superzed_sources::test_support::{FakeRunner, fail, ok};
     use crate::done_review::DoneReviewModal;
@@ -810,17 +686,6 @@ pub(crate) mod tests {
         assert_eq!((text, level), ("GitHub: error", DoneLevel::Error));
     }
 
-    // Le notifiche «Rivedi» salvate prima dell'interfaccia in inglese restano riconosciute:
-    // conta l'azione (tipo e sessione), non l'etichetta.
-    #[test]
-    fn review_notifications_are_matched_by_kind_and_session_not_label() {
-        let old = NotificationAction { kind: superzed_done::REVIEW_ACTION.into(), label: "Rivedi".into(), arg: "s1".into() };
-        assert!(is_review_of(Some(&old), "s1"));
-        assert!(is_review_of(Some(&review_action("s1")), "s1"));
-        assert!(!is_review_of(Some(&old), "s2"));
-        assert!(!is_review_of(Some(&NotificationAction { kind: "other".into(), ..old }), "s1"));
-        assert!(!is_review_of(None, "s1"));
-    }
     use superzed_sources::test_support::{github_connections, github_runner};
 
     pub(crate) const KEY: &str = "done-chat";
@@ -899,13 +764,6 @@ pub(crate) mod tests {
         super::wait_polls()
     }
 
-    pub(crate) fn notifications(cx: &mut VisualTestContext) -> Vec<Notification> {
-        cx.update(|_, cx| {
-            let store = superzed_notifications::NotificationStore::global(cx).unwrap();
-            store.read(cx).list(&NotificationFilter { include_archived: true, ..Default::default() })
-        })
-    }
-
     fn status(chat: &Chat, cx: &mut VisualTestContext) -> Option<String> {
         chat.canvas.read_with(cx, |c, _| c.done_status(chat.node).map(str::to_string))
     }
@@ -918,19 +776,7 @@ pub(crate) mod tests {
         std::fs::write(superzed_done::report_path(chat.dir.path(), SID).unwrap(), text).unwrap();
     }
 
-    fn assert_review_notification(chat: &Chat, cx: &mut VisualTestContext) {
-        let list = notifications(cx);
-        assert_eq!(list.len(), 1, "{list:?}");
-        let n = &list[0];
-        assert!(n.title.starts_with("Report ready: "), "{}", n.title);
-        assert_eq!(n.severity, Severity::Info);
-        assert_eq!(n.source, superzed_done::NOTIFICATION_SOURCE);
-        assert_eq!(n.summary, "1 done · 1 blockers · 1 missing · 1 problems · 2 issues touched");
-        assert_eq!(n.project_root.as_deref(), Some(std::path::Path::new("/repo")));
-        assert_eq!(
-            n.action,
-            Some(NotificationAction { kind: superzed_done::REVIEW_ACTION.into(), label: "Review".into(), arg: SID.into() })
-        );
+    fn assert_report_ready(chat: &Chat, cx: &mut VisualTestContext) {
         assert_eq!(status(chat, cx).as_deref(), Some(STATUS_READY));
         assert_eq!(chat.canvas.read_with(cx, |c, _| c.done_stage(chat.node)), None, "pipeline finita");
     }
@@ -980,15 +826,15 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn a_valid_report_file_raises_the_review_notification(cx: &mut TestAppContext) {
+    async fn a_valid_report_file_makes_the_report_ready(cx: &mut TestAppContext) {
         let (chat, cx) = done_chat(cx, true).await;
         to_done(&chat, cx);
         wait_for_file(&pty(&chat), "\x1b[201~", cx);
         tick(1, cx);
-        assert!(notifications(cx).is_empty(), "file non ancora scritto");
+        assert_eq!(status(&chat, cx).as_deref(), Some(STATUS_PROMPTED), "file non ancora scritto");
         write_report_file(&chat, REPORT_JSON);
         tick(1, cx);
-        assert_review_notification(&chat, cx);
+        assert_report_ready(&chat, cx);
         assert!(chat.claude.calls().is_empty(), "niente claude -p");
         close_all(&chat.canvas, cx);
     }
@@ -1000,11 +846,10 @@ pub(crate) mod tests {
         wait_for_file(&pty(&chat), "\x1b[201~", cx);
         write_report_file(&chat, "{\"done\": [\"Import inv");
         tick(5, cx);
-        assert!(notifications(cx).is_empty());
         assert_eq!(status(&chat, cx).as_deref(), Some(STATUS_PROMPTED), "nessun errore, nessun fallback");
         write_report_file(&chat, REPORT_JSON);
         tick(1, cx);
-        assert_review_notification(&chat, cx);
+        assert_report_ready(&chat, cx);
         assert!(chat.claude.calls().is_empty());
         close_all(&chat.canvas, cx);
     }
@@ -1028,7 +873,7 @@ pub(crate) mod tests {
         let stdin = calls[0].stdin.clone().unwrap();
         assert!(stdin.contains(superzed_done::TRANSCRIPT_SEPARATOR) && stdin.contains("importa gli utenti"), "{stdin}");
         assert_eq!(superzed_done::read_report(chat.dir.path(), SID).unwrap().missing.len(), 1, "salvato nel file");
-        assert_review_notification(&chat, cx);
+        assert_report_ready(&chat, cx);
         close_all(&chat.canvas, cx);
     }
 
@@ -1040,7 +885,7 @@ pub(crate) mod tests {
         to_done(&chat, cx);
         assert_eq!(chat.claude.calls().len(), 1, "subito, senza aspettare");
         assert!(!pty_after_a_while(&pty(&chat), cx).contains("superzed:"), "niente nel PTY");
-        assert_review_notification(&chat, cx);
+        assert_report_ready(&chat, cx);
         close_all(&chat.canvas, cx);
     }
 
@@ -1060,7 +905,7 @@ pub(crate) mod tests {
         assert_eq!(calls.len(), 1);
         let expected = format!("CLAUDE_CONFIG_DIR={}", accounts.path().join("cfg-a2").display());
         assert!(calls[0].args.contains(&expected), "{:?}", calls[0].args);
-        assert_review_notification(&chat, cx);
+        assert_report_ready(&chat, cx);
         close_all(&chat.canvas, cx);
     }
 
@@ -1088,22 +933,17 @@ pub(crate) mod tests {
         tick(wait_polls(), cx);
         assert_eq!(chat.claude.calls().len(), 1);
         assert!(!pty_after_a_while(&pty(&chat), cx).contains("superzed:"));
-        assert_review_notification(&chat, cx);
+        assert_report_ready(&chat, cx);
         close_all(&chat.canvas, cx);
     }
 
     #[gpui::test]
-    async fn a_failed_headless_report_is_an_error_notification(cx: &mut TestAppContext) {
+    async fn a_failed_headless_report_shows_the_error_in_the_status(cx: &mut TestAppContext) {
         let (chat, cx) = done_chat(cx, true).await;
         chat.claude.on("claude -p --output-format json", fail(1, "Credit balance is too low"));
         store(cx).update(cx, |s, cx| s.apply(hook(KEY, json!({"hook_event_name": "SessionEnd"})), cx));
         to_done(&chat, cx);
-        let list = notifications(cx);
-        assert_eq!(list.len(), 1);
-        assert!(list[0].title.starts_with("Report failed: ") && list[0].severity == Severity::Error, "{list:?}");
-        assert_eq!(list[0].summary, "claude -p: exited with 1 (Credit balance is too low)");
-        assert_eq!(list[0].action, None);
-        assert!(status(&chat, cx).unwrap().starts_with("report failed: "));
+        assert_eq!(status(&chat, cx).as_deref(), Some("report failed: claude -p: exited with 1 (Credit balance is too low)"));
         close_all(&chat.canvas, cx);
     }
 
@@ -1117,7 +957,7 @@ pub(crate) mod tests {
         assert_eq!(chat.canvas.read_with(cx, |c, _| c.done_stage(chat.node)), None);
         assert!(!pty_after_a_while(&pty(&chat), cx).contains("superzed:"));
         tick(wait_polls(), cx);
-        assert!(chat.claude.calls().is_empty() && notifications(cx).is_empty());
+        assert!(chat.claude.calls().is_empty());
         close_all(&chat.canvas, cx);
     }
 
@@ -1130,7 +970,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_eq!((status(&chat, cx), chat.canvas.read_with(cx, |c, _| c.done_stage(chat.node))), (None, None));
         tick(wait_polls(), cx);
-        assert!(chat.claude.calls().is_empty() && notifications(cx).is_empty());
+        assert!(chat.claude.calls().is_empty());
         close_all(&chat.canvas, cx);
     }
 
@@ -1165,7 +1005,7 @@ pub(crate) mod tests {
         store(cx).update(cx, |s, cx| s.apply(hook(KEY, json!({"hook_event_name": "Stop"})), cx));
         tick(wait_polls() + 1, cx);
         assert!(!pty_after_a_while(&pty(&chat), cx).contains("superzed:"), "chat libera: niente nel PTY");
-        assert!(chat.claude.calls().is_empty() && notifications(cx).is_empty());
+        assert!(chat.claude.calls().is_empty());
         close_all(&chat.canvas, cx);
     }
 
@@ -1179,8 +1019,7 @@ pub(crate) mod tests {
         left_kanban_while_waiting(cx, true).await;
     }
 
-    // Review 2: rientrare in Fatto tiene report ed esito, non richiede nulla e non duplica
-    // la notifica ancora nuova.
+    // Review 2: rientrare in Fatto tiene report ed esito e non richiede nulla.
     #[gpui::test]
     async fn reentering_done_keeps_the_report_and_its_result(cx: &mut TestAppContext) {
         let (chat, cx) = done_chat(cx, true).await;
@@ -1188,7 +1027,7 @@ pub(crate) mod tests {
         wait_for_file(&pty(&chat), "\x1b[201~", cx);
         write_report_file(&chat, REPORT_JSON);
         tick(1, cx);
-        assert_review_notification(&chat, cx);
+        assert_report_ready(&chat, cx);
         let result = superzed_done::result_path(chat.dir.path(), SID).unwrap();
         let result_text = r#"{"version": 1, "items": {"summary": {"ok": true, "message": "scritto"}}}"#;
         std::fs::write(&result, result_text).unwrap();
@@ -1201,20 +1040,8 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&result).unwrap(), result_text);
         tick(wait_polls(), cx);
         assert_eq!(pty_after_a_while(&pty(&chat), cx).matches("\x1b[200~superzed:").count(), 1, "nessun secondo prompt");
-        assert_review_notification(&chat, cx); // una sola: quella nuova resta
+        assert_report_ready(&chat, cx);
         assert!(chat.claude.calls().is_empty());
-        // presa in carico: al rientro si ripropone
-        let id = notifications(cx)[0].id.clone();
-        cx.update(|_, cx| {
-            let store = superzed_notifications::NotificationStore::global(cx).unwrap();
-            store.update(cx, |s, cx| s.set_state(&id, superzed_notifications::NotificationState::Taken, cx));
-        });
-        store(cx).update(cx, |s, cx| s.set_phase(KEY, Phase::Implementing, cx));
-        to_done(&chat, cx);
-        let list = notifications(cx);
-        assert_eq!(list.len(), 2, "{list:?}");
-        assert!(list.iter().all(|n| n.action == Some(review_action(SID))));
-        assert_eq!(status(&chat, cx).as_deref(), Some(STATUS_READY));
         assert!(result.exists());
         close_all(&chat.canvas, cx);
     }
@@ -1241,7 +1068,7 @@ pub(crate) mod tests {
         tick(wait_polls() + 1, cx);
         assert!(!pty_after_a_while(&pty(&chat), cx).contains("superzed:"), "mai nella chat");
         assert_eq!(chat.claude.calls().len(), 1);
-        assert_review_notification(&chat, cx);
+        assert_report_ready(&chat, cx);
         close_all(&chat.canvas, cx);
     }
 
@@ -1273,7 +1100,7 @@ pub(crate) mod tests {
         to_done(&chat, cx);
         assert_eq!(status(&chat, cx).as_deref(), Some(STATUS_WAITING));
         tick(3, cx);
-        assert!(chat.claude.calls().is_empty() && notifications(cx).is_empty());
+        assert!(chat.claude.calls().is_empty());
         let transcript = chat.dir.path().join("transcript.jsonl");
         store(cx).update(cx, |s, cx| {
             s.apply(hook(KEY, json!({"hook_event_name": "SessionStart", "session_id": SID, "source": "startup", "transcript_path": transcript})), cx)
@@ -1339,8 +1166,6 @@ pub(crate) mod tests {
         assert!(chat.claude.calls().is_empty());
         let result = result_of(&chat);
         assert_eq!((result.items.len(), result.failed().len(), result.known_issues().len()), (4, 0, 1));
-        let outcome = notifications(cx).into_iter().find(|n| n.title.starts_with("GitHub updated: ")).expect("notifica di esito");
-        assert_eq!((outcome.severity, outcome.summary.as_str(), outcome.action.clone()), (Severity::Info, "4 items written", None));
         assert_eq!(chat.canvas.read_with(cx, |c, _| c.done_status(chat.node).map(str::to_string)), Some(STATUS_WRITTEN.into()));
         close_all(&chat.canvas, cx);
     }
@@ -1371,10 +1196,9 @@ pub(crate) mod tests {
         with_report(&chat);
         chat.gh.on("gh issue close", fail(1, "HTTP 502: bad gateway"));
         write_all(&review(&chat, cx), cx);
-        let failed = notifications(cx).into_iter().find(|n| n.severity == Severity::Error).expect("notifica d'errore");
-        assert!(failed.title.starts_with("GitHub: 1 item not written ("), "{}", failed.title);
-        assert_eq!(failed.summary, "#12 (close): gh: HTTP 502: bad gateway");
-        assert_eq!(failed.action, Some(review_action(SID)), "«Rivedi» per riprovare");
+        let failed = status(&chat, cx).expect("errore nello stato");
+        assert!(failed.starts_with("GitHub: 1 item not written ("), "{failed}");
+        assert!(failed.ends_with("\n#12 (close): gh: HTTP 502: bad gateway"), "{failed}");
         chat.gh.on("gh issue close", ok(""));
         let creates = chat.gh.count("gh issue create");
         let modal = review(&chat, cx);
@@ -1383,23 +1207,20 @@ pub(crate) mod tests {
         assert_eq!(chat.gh.count("gh issue create"), creates);
         assert_eq!(chat.gh.count("gh issue close 12"), 2);
         assert!(result_of(&chat).failed().is_empty());
-        let last = notifications(cx).into_iter().rfind(|n| n.title.starts_with("GitHub updated: ")).unwrap();
-        assert_eq!(last.summary, "1 item written", "revisione finale 6: solo le voci di questa scrittura");
-        let failed = notifications(cx).into_iter().find(|n| n.severity == Severity::Error).unwrap();
-        assert_eq!(failed.state, NotificationState::Taken, "riprovata con successo: presa in carico");
+        assert_eq!(status(&chat, cx).as_deref(), Some(STATUS_WRITTEN), "riprovata con successo");
         close_all(&chat.canvas, cx);
     }
 
     #[gpui::test]
-    async fn the_notification_and_the_node_menu_open_the_review(cx: &mut TestAppContext) {
+    async fn the_status_and_the_node_menu_open_the_review(cx: &mut TestAppContext) {
         let (chat, cx) = done_chat(cx, true).await;
         to_done(&chat, cx);
         wait_for_file(&pty(&chat), "\x1b[201~", cx);
         write_report_file(&chat, REPORT_JSON);
         tick(1, cx);
-        let action = notifications(cx)[0].action.clone().expect("Rivedi");
+        assert_report_ready(&chat, cx);
         let gh_calls = chat.gh.calls().len();
-        chat.canvas.update_in(cx, |c, window, cx| c.open_notification_action(&action, window, cx));
+        chat.canvas.update_in(cx, |c, window, cx| c.open_done_review(SID, window, cx));
         cx.run_until_parked();
         assert!(review_open(&chat, cx));
         cx.dispatch_action(menu::Cancel);
@@ -1487,7 +1308,6 @@ pub(crate) mod tests {
             cfg,
             report: report.clone(),
             previous: RunResult::default(),
-            project_root: Some("/repo".into()),
         };
         let path = superzed_done::result_path(&root, SID).unwrap();
         // canvas gia' chiuso: nessuno a cui tornare
@@ -1510,14 +1330,12 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(!cx.update(|_, cx| write_running(&root, SID, cx)));
         assert_eq!((result_of(&chat).items.len(), result_of(&chat).failed().len()), (4, 0));
-        let outcome = notifications(cx).into_iter().find(|n| n.title.starts_with("GitHub updated: ")).expect("notifica anche senza canvas");
-        assert_eq!(outcome.summary, "4 items written");
         assert_eq!((chat.gh.count("gh issue close"), chat.gh.count("gh issue comment 12")), (1, 1));
         close_all(&chat.canvas, cx);
     }
 
-    // Revisione finale 6: dopo una scrittura completa la notifica «Report pronto» e' presa in
-    // carico; rientrare in Fatto dice "già scritto" e non ripropone «Rivedi».
+    // Revisione finale 6: dopo una scrittura completa rientrare in Fatto dice "già scritto"
+    // e non ripropone la revisione.
     #[gpui::test]
     async fn a_fully_written_report_is_not_raised_again(cx: &mut TestAppContext) {
         let (chat, cx) = done_chat(cx, true).await;
@@ -1525,15 +1343,12 @@ pub(crate) mod tests {
         wait_for_file(&pty(&chat), "\x1b[201~", cx);
         write_report_file(&chat, REPORT_JSON);
         tick(1, cx);
-        assert_eq!(notifications(cx)[0].state, NotificationState::New);
+        assert_report_ready(&chat, cx);
         write_all(&review(&chat, cx), cx);
-        let list = notifications(cx);
-        let ready = list.iter().find(|n| n.title.starts_with("Report ready: ")).unwrap();
-        assert_eq!(ready.state, NotificationState::Taken, "scritto tutto: presa in carico");
+        assert_eq!(status(&chat, cx).as_deref(), Some(STATUS_WRITTEN));
         out_of_done(&chat, cx);
         to_done(&chat, cx);
         assert_eq!(status(&chat, cx).as_deref(), Some(STATUS_ALREADY_WRITTEN));
-        assert_eq!(notifications(cx).len(), list.len(), "nessuna nuova «Rivedi»");
         assert_eq!(pty_after_a_while(&pty(&chat), cx).matches("\x1b[200~superzed:").count(), 1, "nessun prompt");
         close_all(&chat.canvas, cx);
     }
@@ -1563,7 +1378,7 @@ pub(crate) mod tests {
         assert!(chat.claude.calls().is_empty(), "prima dei 30 s si aspetta");
         tick(1, cx);
         assert_eq!(chat.claude.calls().len(), 1);
-        assert_review_notification(&chat, cx);
+        assert_report_ready(&chat, cx);
         close_all(&chat.canvas, cx);
     }
 

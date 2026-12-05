@@ -41,7 +41,7 @@ fi
 exit 0
 "#;
 
-/// Il `json_str` degli script che costruiscono JSON dagli argomenti (notify e wait).
+/// Il `json_str` degli script che costruiscono JSON dagli argomenti (wait).
 macro_rules! json_str_sh {
     () => {
         r#"# tutto a byte: in un locale UTF-8 sed rifiuta i byte non validi e non stampa niente
@@ -58,63 +58,6 @@ json_str() {
 "#
     };
 }
-
-/// Nome dello script delle notifiche, in `<dir>/bin` (cartella messa nel `PATH` di claude).
-pub const NOTIFY_SCRIPT: &str = "superzed-notify";
-
-const NOTIFY_SH: &str = concat!(
-    r#"#!/bin/sh
-# superzed-notify: manda una notifica a superzed (JSON su stdin, oppure argomenti)
-usage() {
-  echo "usage: superzed-notify < notification.json" >&2
-  echo "       superzed-notify --severity note|info|warning|error|critical --title T [--summary S] [--details-file F] [--suggested-prompt P]" >&2
-}
-if [ -z "${SUPERZED_NODE-}" ] || [ -z "${SUPERZED_HOOK_TOKEN-}" ] || [ ! -S "${SUPERZED_HOOK_SOCK-}" ]; then
-  echo "superzed-notify: superzed not reachable (SUPERZED_NODE, the token or the socket is missing)" >&2
-  exit 1
-fi
-"#,
-    json_str_sh!(),
-    r#"if [ $# -eq 0 ]; then
-  if [ -t 0 ]; then usage; exit 1; fi
-  # un byte oltre il limite per accorgersi del troppo (niente JSON troncato)
-  body=$(/usr/bin/head -c 4194305)
-  if [ -z "$body" ]; then echo "superzed-notify: empty notification" >&2; usage; exit 1; fi
-  if [ ${#body} -gt 4194304 ]; then echo "superzed-notify: notification too long (max 4 MiB)" >&2; exit 1; fi
-else
-  sev=info title="" summary="" details="" prompt=""
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      -h|--help) usage; exit 0 ;;
-      --severity|--title|--summary|--details-file|--suggested-prompt)
-        if [ $# -lt 2 ]; then echo "superzed-notify: missing value for $1" >&2; exit 1; fi
-        case "$1" in
-          --severity) sev=$2 ;;
-          --title) title=$2 ;;
-          --summary) summary=$2 ;;
-          --details-file)
-            if [ ! -f "$2" ] || [ ! -r "$2" ]; then echo "superzed-notify: file not readable: $2" >&2; exit 1; fi
-            details=$2 ;;
-          --suggested-prompt) prompt=$2 ;;
-        esac
-        shift 2 ;;
-      *) echo "superzed-notify: unknown argument: $1" >&2; usage; exit 1 ;;
-    esac
-  done
-  body="{\"severity\":$(printf '%s' "$sev" | json_str),\"title\":$(printf '%s' "$title" | json_str),\"summary\":$(printf '%s' "$summary" | json_str)"
-  if [ -n "$details" ]; then body="$body,\"details\":$(/usr/bin/head -c 1048577 "$details" | json_str)"; fi
-  if [ -n "$prompt" ]; then body="$body,\"suggested_prompt\":$(printf '%s' "$prompt" | json_str)"; fi
-  body="$body}"
-fi
-if printf 'superzed1 notify %s %s\n%s' "$SUPERZED_NODE" "$SUPERZED_HOOK_TOKEN" "$body" \
-  | /usr/bin/nc -U -w 2 "$SUPERZED_HOOK_SOCK" >/dev/null 2>&1; then
-  echo "notification sent"
-else
-  echo "superzed-notify: sending failed" >&2
-  exit 1
-fi
-"#
-);
 
 /// Nome dello script delle attese, in `<dir>/bin`.
 pub const WAIT_SCRIPT: &str = "superzed-wait";
@@ -182,10 +125,6 @@ pub fn statusline_script() -> &'static str {
     STATUSLINE_SH
 }
 
-pub fn notify_script() -> &'static str {
-    NOTIFY_SH
-}
-
 pub fn settings_json(dir: &Path) -> serde_json::Value {
     let dir = dir.to_string_lossy();
     let hook = format!("sh {} hook", shell_quote(&format!("{dir}/hook.sh")));
@@ -214,24 +153,25 @@ fn write_if_changed(path: &Path, content: &str) -> anyhow::Result<()> {
     std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Scrive i file degli hook in `dir` e `dir/bin/superzed-notify` e `dir/bin/superzed-wait`; ritorna il path di `settings.json`.
+/// Scrive i file degli hook in `dir` e `dir/bin/superzed-wait`; ritorna il path di `settings.json`.
 pub fn write_hook_files(dir: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     write_if_changed(&dir.join("hook.sh"), HOOK_SH)?;
     write_if_changed(&dir.join("statusline.sh"), STATUSLINE_SH)?;
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin)?;
-    let notify = bin.join(NOTIFY_SCRIPT);
-    write_if_changed(&notify, NOTIFY_SH)?;
+    // lo script delle notifiche di una versione precedente non deve restare nel PATH delle chat
+    match std::fs::remove_file(bin.join("superzed-notify")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => log::warn!("superzed: old superzed-notify not removed: {e}"),
+        _ => {}
+    }
     let wait = bin.join(WAIT_SCRIPT);
     write_if_changed(&wait, WAIT_SH)?;
     write_if_changed(&dir.join(WAIT_CONTEXT_FILE), &wait_context_script())?;
     // sempre, anche se il contenuto non e' cambiato: claude li esegue per nome dal PATH
     use std::os::unix::fs::PermissionsExt as _;
-    for script in [&notify, &wait] {
-        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("permissions of {}", script.display()))?;
-    }
+    std::fs::set_permissions(&wait, std::fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("permissions of {}", wait.display()))?;
     let settings = dir.join("settings.json");
     write_if_changed(&settings, &serde_json::to_string_pretty(&settings_json(dir))?)?;
     Ok(settings)
@@ -356,117 +296,8 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
-    fn notify_env(sock: &Path) -> [(&'static str, String); 3] {
+    fn script_env(sock: &Path) -> [(&'static str, String); 3] {
         [("SUPERZED_NODE", "node-3".into()), ("SUPERZED_HOOK_SOCK", sock.to_str().unwrap().into()), ("SUPERZED_HOOK_TOKEN", TOKEN.into())]
-    }
-
-    #[test]
-    fn notify_script_is_executable_and_sends_stdin_json() {
-        let dir = tempfile::tempdir().unwrap();
-        write_hook_files(dir.path()).unwrap();
-        let script = dir.path().join("bin").join(NOTIFY_SCRIPT);
-        use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(std::fs::metadata(&script).unwrap().permissions().mode() & 0o111, 0o111, "eseguibile");
-        let sock = dir.path().join("s.sock");
-        let (_server, rx) = IpcServer::start(sock.clone(), TOKEN.into()).unwrap();
-        let env = notify_env(&sock);
-        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let out = run_args(&script, &[], &env, r#"{"severity":"errore","title":"DB giu'"}"#);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "notification sent");
-        let msg = recv(&rx).expect("notifica");
-        assert_eq!((msg.channel, msg.node_key.as_str()), (Channel::Notify, "node-3"));
-        assert_eq!(msg.payload["title"], "DB giu'");
-    }
-
-    #[test]
-    fn notify_script_builds_json_from_arguments_with_awkward_text() {
-        let dir = tempfile::tempdir().unwrap();
-        write_hook_files(dir.path()).unwrap();
-        let script = dir.path().join("bin").join(NOTIFY_SCRIPT);
-        let details = dir.path().join("d.md");
-        std::fs::write(&details, "riga 1\n\t\"citata\" \\ back\x01\nriga 3\n").unwrap();
-        let sock = dir.path().join("s.sock");
-        let (_server, rx) = IpcServer::start(sock.clone(), TOKEN.into()).unwrap();
-        let env = notify_env(&sock);
-        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let out = run_args(
-            &script,
-            &["--severity", "critico", "--title", "a \"b\" \\ c", "--summary", "s", "--details-file",
-              details.to_str().unwrap(), "--suggested-prompt", "p"],
-            &env,
-            "",
-        );
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let msg = recv(&rx).expect("notifica");
-        assert_eq!(msg.payload["severity"], "critico");
-        assert_eq!(msg.payload["title"], "a \"b\" \\ c");
-        assert_eq!(msg.payload["summary"], "s");
-        assert_eq!(msg.payload["details"], "riga 1\n\t\"citata\" \\ back\nriga 3", "controllo tolto, a capo e tab conservati");
-        assert_eq!(msg.payload["suggested_prompt"], "p");
-    }
-
-    #[test]
-    fn notify_script_errors_are_reported() {
-        let dir = tempfile::tempdir().unwrap();
-        write_hook_files(dir.path()).unwrap();
-        let script = dir.path().join("bin").join(NOTIFY_SCRIPT);
-        let out = run_args(&script, &["--title", "x"], &[], "");
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("superzed not reachable"));
-        let sock = dir.path().join("s.sock");
-        let (_server, _rx) = IpcServer::start(sock.clone(), TOKEN.into()).unwrap();
-        let env = notify_env(&sock);
-        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let out = run_args(&script, &["--boh"], &env, "");
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("unknown argument"));
-        let out = run_args(&script, &["--details-file", "/non/esiste"], &env, "");
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("file not readable"));
-        let out = run_args(&script, &["--details-file", dir.path().to_str().unwrap()], &env, "");
-        assert!(!out.status.success(), "una cartella non e' un file di dettagli");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("file not readable"));
-        let out = run_args(&script, &[], &env, "");
-        assert!(!out.status.success(), "stdin vuoto");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("empty notification"));
-        let out = run_args(&script, &[], &env, &format!("{{\"title\":\"{}\"}}", "x".repeat(4 << 20)));
-        assert!(!out.status.success(), "oltre 4 MiB non si manda JSON troncato");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("too long"));
-        let no_token = [env[0], env[1]];
-        let out = run_args(&script, &["--title", "x"], &no_token, "");
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("superzed not reachable"));
-    }
-
-    // Review Task 4: in un locale UTF-8 vero `sed` rifiutava i byte non validi (output vuoto,
-    // dettagli persi ma "notification sent"); ora si ripulisce a UTF-8 valido e si lavora a byte.
-    #[test]
-    fn notify_script_survives_invalid_utf8_in_a_utf8_locale() {
-        let dir = tempfile::tempdir().unwrap();
-        write_hook_files(dir.path()).unwrap();
-        let script = dir.path().join("bin").join(NOTIFY_SCRIPT);
-        let details = dir.path().join("d.md");
-        std::fs::write(&details, b"inizio \xff met\xc3\xa0\nfine \xc3").unwrap();
-        let sock = dir.path().join("s.sock");
-        let (_server, rx) = IpcServer::start(sock.clone(), TOKEN.into()).unwrap();
-        let env = notify_env(&sock);
-        let mut env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        env.extend([("LANG", "en_US.UTF-8"), ("LC_ALL", "en_US.UTF-8")]);
-        let out = run_args(&script, &["--title", "perché \"no\"", "--details-file", details.to_str().unwrap()], &env, "");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let msg = recv(&rx).expect("notifica");
-        assert_eq!(msg.payload["title"], "perché \"no\"");
-        assert_eq!(msg.payload["details"], "inizio  metà\nfine ", "byte non validi tolti, il resto resta");
-        // taglio di `head -c` a meta' di un carattere multibyte
-        let mut big = "x".repeat(1 << 20).into_bytes();
-        big.extend("è dopo".as_bytes());
-        std::fs::write(&details, &big).unwrap();
-        let out = run_args(&script, &["--title", "t", "--details-file", details.to_str().unwrap()], &env, "");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let msg = recv(&rx).expect("notifica grande");
-        assert_eq!(msg.payload["title"], "t");
-        assert_eq!(msg.payload["details"].as_str().map(str::len), Some(1 << 20), "carattere spezzato tolto");
     }
 
     #[test]
@@ -515,7 +346,7 @@ mod tests {
         let sock = dir.path().join("s.sock");
         let (_server, rx) = IpcServer::start(sock.clone(), TOKEN.into()).unwrap();
         let responder = answer_next_message(rx, Some("ok #212 https://github.com/acme/acme_app/issues/212"));
-        let env = notify_env(&sock);
+        let env = script_env(&sock);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let out = run_args(
             &script,
@@ -547,7 +378,7 @@ mod tests {
 
         let sock = dir.path().join("s.sock");
         let (_server, rx) = IpcServer::start(sock.clone(), TOKEN.into()).unwrap();
-        let env = notify_env(&sock);
+        let env = script_env(&sock);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
         let responder = answer_next_message(rx.clone(), Some("error: no GitHub remote: origin is not configured"));

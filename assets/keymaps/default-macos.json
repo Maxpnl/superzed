@@ -1794,7 +1794,6 @@
       "cmd-3": ["superzed::SidebarView", 3],
       "cmd-4": ["superzed::SidebarView", 4],
       "cmd-5": ["superzed::SidebarView", 5],
-      "cmd-6": ["superzed::SidebarView", 6],
       "cmd-alt-k": "superzed::OpenKanban",
     },
   },
@@ -1907,7 +1906,7 @@
   // pannello fonte: cmd-up/down vincono su menu::SelectFirst/SelectLast (legati senza
   // contesto, che altrimenti arrivano prima del contesto `Canvas`)
   {
-    "context": "Kanban || Automations || SuperzedSourcePanel",
+    "context": "Kanban || SuperzedSourcePanel",
     "bindings": {
       "cmd-up": "superzed::FocusChatUp",
       "cmd-down": "superzed::FocusChatDown",
@@ -1918,7 +1917,7 @@
   // workspace (`superzed_canvas::init`) inoltra al canvas del progetto attivo. Le
   // cmd-frecce restano quelle di sempre in questi pannelli (nessun binding nuovo).
   {
-    "context": "SuperzedSessions || SuperzedSources || SuperzedNotifications || SuperzedSearch",
+    "context": "SuperzedSessions || SuperzedSources || SuperzedSearch",
     "bindings": {
       "cmd-alt-right": "superzed::FocusNextArea",
       "cmd-alt-left": "superzed::FocusPreviousArea",
@@ -1986,7 +1985,6 @@
       "cmd-3": ["superzed::SidebarView", 3],
       "cmd-4": ["superzed::SidebarView", 4],
       "cmd-5": ["superzed::SidebarView", 5],
-      "cmd-6": ["superzed::SidebarView", 6],
     },
   },
   // superzed: in una nota lo zoom e' quello del canvas (tutto globale, niente zoom del

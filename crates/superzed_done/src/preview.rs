@@ -274,7 +274,7 @@ pub fn action_label(a: &Action) -> String {
     }
 }
 
-/// Etichetta leggibile della voce `key` nelle notifiche: dalle azioni appena scritte (con
+/// Etichetta leggibile della voce `key` negli errori di scrittura: dalle azioni appena scritte (con
 /// i testi modificati), se no dal report; chiave sconosciuta: la chiave.
 pub fn item_label(key: &str, actions: &[Action], report: &Report) -> String {
     if let Some(a) = actions.iter().find(|a| a.key() == key) {

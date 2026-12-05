@@ -149,19 +149,7 @@ pub fn report_json(r: &Report) -> String {
     serde_json::to_string_pretty(&v).unwrap_or_default()
 }
 
-/// Una riga per la card della notifica.
-pub fn report_summary(r: &Report) -> String {
-    format!(
-        "{} done · {} blockers · {} missing · {} problems · {} issues touched",
-        r.done.len(),
-        r.blockers.len(),
-        r.missing.len(),
-        r.problems.len(),
-        r.issues_touched.len()
-    )
-}
-
-/// Markdown del report (dettagli della notifica e riepilogo sull'issue principale); le
+/// Markdown del report (riepilogo sull'issue principale); le
 /// sezioni vuote non compaiono.
 pub fn report_markdown(r: &Report) -> String {
     let mut out = String::new();
@@ -414,7 +402,6 @@ mod tests {
     #[test]
     fn summary_and_markdown() {
         let r = parse_report(FULL, SID).unwrap();
-        assert_eq!(report_summary(&r), "2 done · 2 blockers · 1 missing · 1 problems · 2 issues touched");
         let md = report_markdown(&r);
         assert!(md.starts_with("## Fatto\n- Import utenti\n- Login\n"), "{md}");
         assert!(md.contains("## Blocchi\n- Policy annullamento (in attesa di design)\n- Staging\n"), "{md}");

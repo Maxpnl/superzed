@@ -212,7 +212,7 @@ pub async fn read_waiting(runner: &Arc<dyn Runner>, repo: &str, user: Option<&st
 
 /// Apre l'attesa, salvo che ce ne sia gia' una aperta con lo stesso titolo, di qualunque
 /// sessione: un'automazione parte ogni volta con una sessione nuova e non deve aprire una
-/// issue (e una notifica) a ogni giro per lo stesso blocco.
+/// issue a ogni giro per lo stesso blocco.
 pub async fn open_wait(runner: &Arc<dyn Runner>, cfg: &PmConfig, session: &str, request: &WaitRequest) -> Result<OpenedWait, String> {
     if !safe_session_id(session) {
         return Err(format!("invalid session id “{}”", session.chars().take(64).collect::<String>()));

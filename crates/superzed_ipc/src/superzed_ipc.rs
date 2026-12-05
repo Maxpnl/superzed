@@ -1,8 +1,6 @@
 //! Socket Unix locale di superzed: riceve dagli script di claude un header
-//! (`superzed1 <canale> <chiave> <token>`) e un corpo. Quattro canali: `hook` e `status`
-//! (il JSON di Claude Code, fino a `MAX_PAYLOAD`), `notify` (le notifiche di
-//! `superzed-notify`, fino a `MAX_NOTIFY_PAYLOAD`; un corpo non JSON arriva come testo) e
-//! `wait` (a due vie: una riga JSON, e chi riceve il messaggio risponde con `IpcReply`).
+//! (`superzed1 <canale> <chiave> <token>`) e un corpo JSON fino a `MAX_PAYLOAD`. Tre canali: `hook` e `status`
+//! (il JSON di Claude Code) e `wait` (a due vie: una riga JSON, e chi riceve il messaggio risponde con `IpcReply`).
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -10,8 +8,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 pub const MAX_PAYLOAD: usize = 1 << 20;
-/// Limite del corpo del canale `notify` (i dettagli possono essere lunghi).
-pub const MAX_NOTIFY_PAYLOAD: usize = 4 << 20;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// `sun_path` di macOS e' 104 byte: si resta sotto con margine.
@@ -21,7 +17,6 @@ const MAX_SOCKET_PATH: usize = 100;
 pub enum Channel {
     Hook,
     Status,
-    Notify,
     Wait,
 }
 
@@ -80,7 +75,6 @@ pub fn parse_header(line: &str, token: &str) -> Option<(Channel, String)> {
     let channel = match channel {
         "hook" => Channel::Hook,
         "status" => Channel::Status,
-        "notify" => Channel::Notify,
         "wait" => Channel::Wait,
         _ => return None,
     };
@@ -155,7 +149,7 @@ fn read_message(stream: UnixStream, token: &str) -> Option<IpcMessage> {
         log::debug!("superzed ipc: read timeout not set: {e}");
     }
     let reply_stream = stream.try_clone().ok();
-    let mut reader = BufReader::new(stream.take(MAX_NOTIFY_PAYLOAD as u64 + 257));
+    let mut reader = BufReader::new(stream.take(MAX_PAYLOAD as u64 + 257));
     let mut header = String::new();
     reader.read_line(&mut header).ok()?;
     if !header.ends_with('\n') {
@@ -172,21 +166,10 @@ fn read_message(stream: UnixStream, token: &str) -> Option<IpcMessage> {
     } else {
         reader.read_to_end(&mut body).ok()?;
     }
-    let limit = match channel {
-        Channel::Notify => MAX_NOTIFY_PAYLOAD,
-        Channel::Hook | Channel::Status | Channel::Wait => MAX_PAYLOAD,
-    };
-    if body.len() > limit {
+    if body.len() > MAX_PAYLOAD {
         return None;
     }
-    let payload = if channel == Channel::Notify {
-        // lossy: un byte non valido o un carattere spezzato non fanno cadere il JSON;
-        // una notifica in testo semplice resta valida (la interpreta il destinatario)
-        let text = String::from_utf8_lossy(&body);
-        serde_json::from_str(&text).unwrap_or_else(|_| serde_json::Value::String(text.trim().to_string()))
-    } else {
-        serde_json::from_slice(&body).ok()?
-    };
+    let payload = serde_json::from_slice(&body).ok()?;
     let reply = if channel == Channel::Wait {
         let reply_stream = reply_stream?;
         if let Err(e) = reply_stream.set_write_timeout(Some(REPLY_WRITE_TIMEOUT)) {
@@ -280,48 +263,6 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         drop(server);
         assert!(!path.exists());
-    }
-
-    #[test]
-    fn notify_header() {
-        assert_eq!(parse_header(&format!("superzed1 notify k-2 {TOKEN}"), TOKEN), Some((Channel::Notify, "k-2".into())));
-    }
-
-    #[test]
-    fn notify_body_that_is_not_json_is_kept_as_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("t.sock");
-        let (_server, rx) = IpcServer::start(path.clone(), TOKEN.into()).unwrap();
-        send(&path, format!("superzed1 notify node-1 {TOKEN}\ndisco pieno").as_bytes());
-        let msg = recv(&rx).expect("notifica");
-        assert_eq!(msg.channel, Channel::Notify);
-        assert_eq!(msg.payload, serde_json::Value::String("disco pieno".into()));
-    }
-
-    // Review Task 4: un carattere spezzato o un byte non valido non deve far cadere il JSON.
-    #[test]
-    fn notify_body_with_invalid_utf8_is_still_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("t.sock");
-        let (_server, rx) = IpcServer::start(path.clone(), TOKEN.into()).unwrap();
-        let mut bytes = format!("superzed1 notify node-1 {TOKEN}\n").into_bytes();
-        bytes.extend_from_slice(b"{\"title\":\"a\xff b\",\"details\":\"x\xc3\"}");
-        send(&path, &bytes);
-        let msg = recv(&rx).expect("notifica");
-        assert_eq!(msg.payload["title"], "a\u{fffd} b");
-        assert_eq!(msg.payload["details"], "x\u{fffd}");
-    }
-
-    #[test]
-    fn notify_accepts_bodies_over_the_hook_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("t.sock");
-        let (_server, rx) = IpcServer::start(path.clone(), TOKEN.into()).unwrap();
-        let big = format!("{{\"details\":\"{}\"}}", "x".repeat(MAX_PAYLOAD + 10));
-        send(&path, format!("superzed1 hook node-1 {TOKEN}\n{big}").as_bytes());
-        send(&path, format!("superzed1 notify node-2 {TOKEN}\n{big}").as_bytes());
-        let msg = recv(&rx).expect("solo la notifica passa");
-        assert_eq!((msg.channel, msg.node_key.as_str()), (Channel::Notify, "node-2"));
     }
 
     #[test]

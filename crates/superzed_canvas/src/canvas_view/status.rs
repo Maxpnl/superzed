@@ -5,17 +5,14 @@ use super::*;
 use crate::worktrees::{Worktree, read_worktrees};
 use collections::HashSet;
 use std::path::Path;
-use superzed_done::{DoneEnv, WAITING_FILE, WaitOn, WaitingItem};
+use superzed_done::{DoneEnv, WAITING_FILE, WaitingItem};
 use superzed_ipc::IpcReply;
-use superzed_notifications::{NewNotification, NotificationStore, Severity};
 use superzed_sessions::SessionState;
 use superzed_sources::Runner;
 use superzed_sources::github::PmConfig;
 
 pub const STATUS_REFRESH: Duration = Duration::from_secs(60);
 const STATUS_SIZE: (f32, f32) = (720., 520.);
-/// Sorgente delle notifiche delle attese.
-pub const WAITING_SOURCE: &str = "Waiting";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum WaitingState {
@@ -332,7 +329,7 @@ impl CanvasView {
     }
 
     /// Chiude la issue dell'attesa: la riga sparisce subito; se `gh` fallisce torna con
-    /// il giro successivo e arriva una notifica d'errore.
+    /// il giro successivo e l'errore si vede in un avviso.
     pub fn close_waiting_item(&mut self, number: u64, cx: &mut Context<Self>) {
         let Some(env) = DoneEnv::get(cx) else {
             return;
@@ -344,7 +341,7 @@ impl CanvasView {
         let config = match config {
             Ok(config) => config,
             Err(error) => {
-                self.status_notify(Severity::Error, format!("Waiting item #{number} not closed"), error, cx);
+                self.warn(format!("Waiting item #{number} not closed: {error}"), cx);
                 return;
             }
         };
@@ -366,7 +363,7 @@ impl CanvasView {
                         canvas.status.opened.retain(|_, waits| !waits.is_empty());
                     }
                     Err(error) => {
-                        canvas.status_notify(Severity::Error, format!("Waiting item #{number} not closed"), error, cx);
+                        canvas.warn(format!("Waiting item #{number} not closed: {error}"), cx);
                         canvas.refresh_status(cx);
                     }
                 }
@@ -446,7 +443,6 @@ impl CanvasView {
             let opened = cx
                 .background_spawn({
                     let session_id = session_id.clone();
-                    let request = request.clone();
                     async move { superzed_done::open_wait(&runner, &config, &session_id, &request).await }
                 })
                 .await;
@@ -457,7 +453,7 @@ impl CanvasView {
             this.update(cx, |canvas, cx| {
                 canvas.status.waits_in_flight.remove(&title);
                 if let Ok(opened) = opened {
-                    canvas.wait_opened(session_id, opened, request, cx);
+                    canvas.wait_opened(session_id, opened, cx);
                 }
             })
             .ok();
@@ -477,48 +473,19 @@ impl CanvasView {
         Ok(PreparedWait { runner: env.gh.clone(), config, session_id, request })
     }
 
-    fn wait_opened(
-        &mut self,
-        session_id: String,
-        opened: superzed_done::OpenedWait,
-        request: superzed_done::WaitRequest,
-        cx: &mut Context<Self>,
-    ) {
+    fn wait_opened(&mut self, session_id: String, opened: superzed_done::OpenedWait, cx: &mut Context<Self>) {
         let issue = opened.issue;
         let after_refresh = self.status.refresh_sequence;
         let waits = self.status.opened.entry(session_id).or_default();
         if !waits.iter().any(|wait| wait.number == issue.number) {
             waits.push(OpenedWait { number: issue.number, title: opened.title, after_refresh });
         }
-        // un'attesa gia' aperta (da un giro precedente di un'automazione) e' gia' stata notificata
-        if opened.created && request.on == WaitOn::Me {
-            self.status_notify(Severity::Warning, format!("Waiting on you: {}", request.title), issue.url, cx);
-        }
         self.refresh_status(cx);
-    }
-
-    fn status_notify(&self, severity: Severity, title: String, summary: String, cx: &mut Context<Self>) {
-        let Some(store) = NotificationStore::global(cx) else {
-            return;
-        };
-        let notification = NewNotification {
-            severity,
-            title,
-            summary,
-            details: None,
-            suggested_prompt: None,
-            project_root: self.project_root_path(cx),
-            source: WAITING_SOURCE.into(),
-        };
-        store.update(cx, |store, cx| {
-            store.add(notification, cx);
-        });
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::done::tests::notifications;
     use super::super::tests::{capture_spec, close_all, hook, store};
     use super::*;
     use crate::test_support::workspace_with_repo;
@@ -632,7 +599,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    async fn gh_down_shows_the_local_copy_with_the_error_and_no_notification(cx: &mut TestAppContext) {
+    async fn gh_down_shows_the_local_copy_with_the_error(cx: &mut TestAppContext) {
         let (setup, cx) = setup(cx, true).await;
         refresh(&setup, cx);
         let WaitingState::Fresh { items: fresh, .. } = waiting(&setup, cx) else {
@@ -656,7 +623,6 @@ pub(super) mod tests {
         };
         assert_eq!((items, read_at), (vec![], None), "nessuna copia, non una copia del 1970");
         assert!(error.contains("502"), "{error}");
-        assert!(notifications(cx).is_empty(), "{:?}", notifications(cx));
     }
 
     #[gpui::test]
@@ -715,7 +681,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    async fn a_wait_from_a_chat_opens_the_issue_answers_and_notifies_when_it_is_on_me(cx: &mut TestAppContext) {
+    async fn a_wait_from_a_chat_opens_the_issue_and_answers(cx: &mut TestAppContext) {
         let (setup, cx) = setup(cx, true).await;
         setup.gh.on("gh issue list", ok("[]"));
         setup.gh.on("gh label create", ok(""));
@@ -735,11 +701,6 @@ pub(super) mod tests {
         assert!(mine);
         assert_eq!(answer(client), "ok #212 https://github.com/acme/acme_app/issues/212\n");
         assert_eq!(setup.gh.count("gh issue create -R acme/acme_app"), 1);
-        let list = notifications(cx);
-        assert_eq!(list.len(), 1, "{list:?}");
-        assert_eq!(list[0].title, "Waiting on you: Staging API key for the mailer");
-        assert_eq!(list[0].source, WAITING_SOURCE);
-        assert_eq!(list[0].severity, Severity::Warning);
         assert_eq!(setup.canvas.read_with(cx, |c, _| c.session_waits("s-1")), vec![(212, "Staging API key for the mailer".to_string())]);
         assert_eq!(setup.gh.count("gh issue list"), lists + 2, "la lista di open_wait e quella del refresh");
         assert!(matches!(waiting(&setup, cx), WaitingState::Fresh { .. }), "parte un refresh");
@@ -748,7 +709,6 @@ pub(super) mod tests {
         let (mine, line) = wait(&setup, "k-1", json!({"title": "Firewall rule for the reporting database", "on": "Ops team"}), cx);
         assert!(mine);
         assert_eq!(line, "ok #213 https://github.com/acme/acme_app/issues/213\n");
-        assert_eq!(notifications(cx).len(), 1, "attesa su altri: nessuna notifica");
 
         let (mine, line) = wait(&setup, "unknown", json!({"title": "x", "on": "me"}), cx);
         assert!(!mine);
@@ -767,9 +727,9 @@ pub(super) mod tests {
     }
 
     /// Un'automazione parte ogni volta con una sessione nuova: la stessa attesa ancora
-    /// aperta su GitHub si riusa, senza una issue ne' una notifica in piu'.
+    /// aperta su GitHub si riusa, senza una issue in piu'.
     #[gpui::test]
-    async fn a_wait_already_open_on_github_is_reused_without_a_notification(cx: &mut TestAppContext) {
+    async fn a_wait_already_open_on_github_is_reused(cx: &mut TestAppContext) {
         let (setup, cx) = setup(cx, true).await;
         setup.gh.on("gh issue list", ok(OPEN_212));
         setup.gh.on("gh label create", ok(""));
@@ -779,7 +739,6 @@ pub(super) mod tests {
         assert!(mine);
         assert_eq!(line, "ok #212 https://github.com/acme/acme_app/issues/212\n");
         assert_eq!(setup.gh.count("gh issue create"), 0);
-        assert!(notifications(cx).is_empty(), "{:?}", notifications(cx));
         assert_eq!(setup.canvas.read_with(cx, |c, _| c.session_waits("s-run-2")), vec![(212, "Staging API key for the mailer".to_string())]);
         close_all(&setup.canvas, cx);
     }
@@ -954,8 +913,7 @@ pub(super) mod tests {
         let six_days = chat(&setup, "idle-6", Some("s-6"), replied(6), cx);
         let one_day = chat(&setup, "idle-1", Some("s-1"), replied(1), cx);
         let automation = chat(&setup, "automation", Some("s-a"), SessionTimes::default(), cx);
-        setup.canvas.update(cx, |c, cx| {
-            c.ensure_container(DockKind::Automations, cx);
+        setup.canvas.update(cx, |c, _| {
             if let Some(frame) = c.model.frame_mut(automation) {
                 frame.dock = Some(DockKind::Automations);
             }
@@ -993,7 +951,7 @@ pub(super) mod tests {
         });
         cx.run_until_parked();
         assert_eq!(setup.gh.count("gh issue close 171 --repo acme/acme_app"), 1);
-        assert!(notifications(cx).is_empty());
+        assert_eq!(setup.canvas.read_with(cx, |c, _| c.last_warning().map(str::to_string)), None);
 
         setup.gh.on("gh issue close", fail(1, "HTTP 403: Resource not accessible by integration"));
         let lists = setup.gh.count("gh issue list");
@@ -1001,9 +959,8 @@ pub(super) mod tests {
         cx.run_until_parked();
         assert_eq!(setup.gh.count("gh issue list"), lists + 1, "refresh dopo il fallimento");
         assert_eq!(numbers(waiting(&setup, cx).items()), [208, 212, 171], "la voce torna con il refresh");
-        let list = notifications(cx);
-        assert_eq!(list.len(), 1, "{list:?}");
-        assert_eq!(list[0].severity, Severity::Error);
-        assert!(list[0].summary.contains("Resource not accessible by integration"), "{}", list[0].summary);
+        let warning = setup.canvas.read_with(cx, |c, _| c.last_warning().map(str::to_string)).expect("avviso");
+        assert!(warning.starts_with("Waiting item #212 not closed: "), "{warning}");
+        assert!(warning.contains("Resource not accessible by integration"), "{warning}");
     }
 }

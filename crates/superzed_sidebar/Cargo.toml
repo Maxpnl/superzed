@@ -12,7 +12,6 @@ workspace = true
 path = "src/superzed_sidebar.rs"
 
 [dependencies]
-chrono.workspace = true
 db.workspace = true
 editor.workspace = true
 git_ui.workspace = true
@@ -23,7 +22,6 @@ project_panel.workspace = true
 superzed_accounts.workspace = true
 superzed_actions.workspace = true
 superzed_canvas.workspace = true
-superzed_notifications.workspace = true
 superzed_sessions.workspace = true
 superzed_sources.workspace = true
 ui.workspace = true
@@ -45,7 +43,6 @@ remote_connection = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 settings = { workspace = true, features = ["test-support"] }
 superzed_accounts = { workspace = true, features = ["test-support"] }
-superzed_done = { workspace = true, features = ["test-support"] }
 superzed_ipc.workspace = true
 superzed_sources = { workspace = true, features = ["test-support"] }
 task.workspace = true

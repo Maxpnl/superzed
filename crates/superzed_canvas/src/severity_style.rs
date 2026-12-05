@@ -1,8 +1,8 @@
-//! Stile per gravita', uguale per le card delle notifiche e le righe delle fonti: sfondo
+//! Stile per gravita' delle righe delle fonti: sfondo
 //! neutro, testo nei colori normali, barra verticale a sinistra nel colore d'accento del
 //! tema; Critical ha anche lo sfondo d'errore e l'icona. Colori solo dal tema.
 use gpui::{App, Div, Hsla, px};
-use superzed_notifications::Severity;
+use superzed_sources::Severity;
 use theme::StatusColors;
 use ui::{ActiveTheme as _, Icon, IconName, IconSize, prelude::*};
 

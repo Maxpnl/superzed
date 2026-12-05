@@ -1,5 +1,6 @@
-//! Automazioni del canvas: la definizione di ogni chat agganciata alla sezione
-//! Automazioni, il form che le crea e le modifica, e le righe delle fasce di controllo.
+//! Automazioni del canvas: la definizione di ogni chat agganciata alla colonna delle
+//! Automazioni del kanban, il form che le crea e le modifica, e le righe delle fasce di
+//! controllo.
 use super::*;
 use crate::automation::{AutomationDef, AutomationDraft, Decision, Outcome, Readiness, RunPhase};
 use crate::automation_form::{self, AccountChoice};
@@ -13,8 +14,6 @@ pub struct AutomationRuntime {
     /// Da quando si contano le scadenze di un'automazione mai eseguita.
     pub anchor: DateTime<Local>,
     pub phase: RunPhase,
-    /// Notifiche arrivate durante l'esecuzione in corso.
-    pub notified: u32,
     /// Quando e' partito il prompt dell'esecuzione in corso.
     pub prompt_sent: Option<DateTime<Local>>,
     /// Perche' l'ultima esecuzione e' fallita, se lo sappiamo (solo in memoria).
@@ -27,7 +26,7 @@ impl AutomationRuntime {
     /// l'ancora e' la creazione salvata nella definizione.
     pub fn new(mut def: AutomationDef, now: DateTime<Local>) -> Self {
         let anchor = *def.created_at.get_or_insert(now);
-        Self { def, anchor, phase: RunPhase::Idle, notified: 0, prompt_sent: None, note: None, _timeout: None }
+        Self { def, anchor, phase: RunPhase::Idle, prompt_sent: None, note: None, _timeout: None }
     }
 }
 
@@ -69,7 +68,7 @@ impl CanvasView {
         Local::now()
     }
 
-    /// "+" della sezione: apre il form di una nuova automazione.
+    /// "+" della colonna: apre il form di una nuova automazione.
     pub fn new_automation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
@@ -103,15 +102,15 @@ impl CanvasView {
         choices
     }
 
-    /// Chat claude nuova agganciata alle Automazioni (create se mancano), con la sua
-    /// definizione e il nome come titolo.
+    /// Chat claude nuova agganciata alle Automazioni (il kanban si crea se manca), con la
+    /// sua definizione e il nome come titolo.
     pub fn create_automation(&mut self, draft: AutomationDraft, window: &mut Window, cx: &mut Context<Self>) {
         self.open_automation_chat(AutomationDef::from_draft(draft), window, cx);
     }
 
     /// Chat claude nuova per `def`, sull'account della definizione (o dello scheduler).
     fn open_automation_chat(&mut self, def: AutomationDef, window: &mut Window, cx: &mut Context<Self>) {
-        self.ensure_container(DockKind::Automations, cx);
+        self.ensure_kanban(cx);
         self.dock_next_claude = Some(DockKind::Automations);
         self.next_claude_account = def.account.clone();
         self.next_claude_automation = Some(def);
@@ -193,30 +192,20 @@ impl CanvasView {
         self.nodes_changed(cx);
     }
 
-    /// Intestazione e fasce delle Automazioni dal rem dell'interfaccia (lo stesso di
-    /// `window.rem_size()`, che segue `ui_font_size`): servono anche dove non c'e' la
-    /// finestra (layout, hit-test).
-    pub fn automations_metrics(&self, cx: &App) -> automations_layout::Metrics {
-        automations_layout::Metrics::for_rem(self.ui_rem(cx))
-    }
-
     pub fn automation(&self, node: NodeId) -> Option<&AutomationDef> {
         self.automations.get(&node).map(|r| &r.def)
     }
 
     /// Le fasce di controllo, una per chat delle Automazioni con una definizione.
     pub fn automation_rows(&self, cx: &App) -> Vec<AutomationRow> {
-        let Some(origin) = self
-            .container_node(DockKind::Automations)
-            .and_then(|a| self.model.frame(a))
-            .map(|f| f.origin)
-        else {
+        let Some(origin) = self.kanban_node().and_then(|kanban| self.model.frame(kanban)).map(|f| f.origin) else {
             return Vec::new();
         };
         let members = self.dock_members(DockKind::Automations);
-        let chat_size = self.chat_size(DockKind::Automations);
-        let metrics = self.automations_metrics(cx);
-        let layout = automations_layout::layout(origin, &members, chat_size, metrics);
+        let chat_size = self.chat_size();
+        let metrics = self.kanban_metrics(cx);
+        // le fasce dipendono solo dalle chat delle Automazioni
+        let layout = kanban_layout::layout(origin, &members, &[], chat_size, metrics);
         let now = self.now();
         layout
             .bands
@@ -343,7 +332,6 @@ impl CanvasView {
         };
         rt.def.last_run = Some(now);
         rt.phase = RunPhase::Clearing;
-        rt.notified = 0;
         rt.prompt_sent = None;
         rt.note = None;
         // ctrl-u svuota un input scritto a meta', poi /clear
@@ -389,7 +377,7 @@ impl CanvasView {
         }))
     }
 
-    /// Il prompt completo (con le istruzioni di notifica) seguito da Invio.
+    /// Il prompt dell'automazione seguito da Invio.
     pub(crate) fn automation_send_prompt(&mut self, node: NodeId, cx: &mut Context<Self>) {
         let Some(rt) = self.automations.get(&node) else {
             return;
@@ -397,7 +385,7 @@ impl CanvasView {
         if rt.phase != RunPhase::Clearing || !self.terminals.contains_key(&node) {
             return;
         }
-        let prompt = crate::automation::full_prompt(&rt.def.prompt);
+        let prompt = rt.def.prompt.trim().to_string();
         // ricontrollo: il /clear ha portato a un claude vivo e libero
         if self.chat_readiness(node, cx) != Readiness::Ready {
             self.fail_automation_run(node, Some(NO_RESPONSE.to_string()), cx);
@@ -430,7 +418,7 @@ impl CanvasView {
     }
 
     /// Esecuzione rimasta aperta senza `Stop`: passato almeno un tick dal prompt, una chat
-    /// non piu' al lavoro la chiude (libera → ok/notifiche, uscita o in errore → fallita).
+    /// non piu' al lavoro la chiude (libera → ok, uscita o in errore → fallita).
     fn close_stale_run(&mut self, node: NodeId, now: DateTime<Local>, cx: &mut Context<Self>) {
         use superzed_sessions::SessionState;
         let Some(rt) = self.automations.get(&node) else {
@@ -480,13 +468,7 @@ impl CanvasView {
         if rt.phase != RunPhase::Running {
             return;
         }
-        rt.def.last_outcome = Some(if failed {
-            Outcome::Failed
-        } else if rt.notified > 0 {
-            Outcome::Notified(rt.notified)
-        } else {
-            Outcome::Ok
-        });
+        rt.def.last_outcome = Some(if failed { Outcome::Failed } else { Outcome::Ok });
         rt.phase = RunPhase::Idle;
         rt.prompt_sent = None;
         rt.note = if failed { Some("claude error".to_string()) } else { None };

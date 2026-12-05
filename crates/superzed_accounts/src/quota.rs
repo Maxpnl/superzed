@@ -1,7 +1,7 @@
 //! Quote di un account: parsing della risposta di `oauth/usage` (formato `limits[]`
 //! e legacy `five_hour`/`seven_day`), `rate_limits` della status line, rimanente e
 //! avvisi di quota bassa. Puro.
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use superzed_sessions::{RateLimits, RateWindow};
 
@@ -111,45 +111,6 @@ pub fn remaining_pct(limit: Option<&Limit>, now: DateTime<Utc>) -> Option<u8> {
     limit.map(|l| l.remaining(now).round() as u8)
 }
 
-/// Sotto questa percentuale rimanente arriva la notifica.
-pub const LOW_QUOTA: f32 = 10.0;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct LowQuota {
-    /// "5h" o "settimana".
-    pub window: &'static str,
-    pub remaining: u8,
-    pub resets_at: Option<DateTime<Utc>>,
-}
-
-impl LowQuota {
-    /// Una notifica per account, finestra e reset (al minuto piu' vicino: endpoint e
-    /// status line danno lo stesso reset con qualche secondo di differenza).
-    pub fn key(&self, account_id: &str) -> String {
-        let minute = self.resets_at.map(|r| (r.timestamp() + 30).div_euclid(60)).unwrap_or(0);
-        format!("{account_id}|{}|{minute}", self.window)
-    }
-
-    pub fn summary(&self) -> String {
-        let reset = self
-            .resets_at
-            .map(|r| format!(" (reset {})", r.with_timezone(&Local).format("%d/%m %H:%M")))
-            .unwrap_or_default();
-        format!("{}: {}% left{reset}", self.window, self.remaining)
-    }
-}
-
-pub fn low_quota_warnings(q: &Quota, now: DateTime<Utc>) -> Vec<LowQuota> {
-    [("5h", q.session.as_ref()), ("week", q.weekly.as_ref())]
-        .into_iter()
-        .filter_map(|(window, l)| {
-            let l = l?;
-            let remaining = l.remaining(now);
-            (remaining < LOW_QUOTA).then(|| LowQuota { window, remaining: remaining.round() as u8, resets_at: l.resets_at })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone as _;
@@ -215,24 +176,5 @@ mod tests {
         assert_eq!(remaining_pct(None, t(10)), None);
         let no_reset = Limit { used_percent: 20.4, resets_at: None, seen_at: t(9) };
         assert_eq!(remaining_pct(Some(&no_reset), t(23)), Some(80));
-    }
-
-    #[test]
-    fn low_quota_warnings_have_a_key_per_reset_window() {
-        let q = Quota {
-            session: Some(Limit { used_percent: 93., resets_at: Some(t(14)), seen_at: t(9) }),
-            weekly: Some(Limit { used_percent: 50., resets_at: None, seen_at: t(9) }),
-            ..Default::default()
-        };
-        let w = low_quota_warnings(&q, t(10));
-        assert_eq!(w, vec![LowQuota { window: "5h", remaining: 7, resets_at: Some(t(14)) }]);
-        assert_eq!(w[0].key("a1"), format!("a1|5h|{}", t(14).timestamp() / 60));
-        // endpoint e status line danno reset che differiscono di qualche secondo
-        let near = |secs: i64| LowQuota { resets_at: Some(t(14) + chrono::Duration::seconds(secs)), ..w[0].clone() };
-        assert_eq!(near(-20).key("a1"), w[0].key("a1"), "stesso minuto (arrotondato)");
-        assert_eq!(near(25).key("a1"), w[0].key("a1"));
-        assert_ne!(near(3600).key("a1"), w[0].key("a1"), "finestra diversa");
-        assert!(w[0].summary().starts_with("5h: 7% left"), "{}", w[0].summary());
-        assert!(low_quota_warnings(&q, t(15)).is_empty(), "dopo il reset niente avviso");
     }
 }

@@ -46,7 +46,7 @@ pub fn shell_node_spec(shell: &str, cwd: Option<PathBuf>) -> SpawnInTerminal {
 /// senza trap la shell `-c` morirebbe insieme a claude; un trap con handler viene
 /// resettato nei figli, quindi claude riceve ctrl-c normalmente.
 pub fn claude_node_spec(shell: &str, cwd: Option<PathBuf>, launch: &ClaudeLaunch) -> SpawnInTerminal {
-    // la cartella di superzed-notify davanti al PATH (claude e i suoi strumenti la vedono)
+    // la cartella di superzed-wait davanti al PATH (claude e i suoi strumenti la vedono)
     let path = launch
         .path_prefix
         .as_ref()
@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_node_exports_the_notify_bin_on_path() {
+    fn claude_node_exports_the_scripts_dir_on_path() {
         let mut l = launch();
         l.path_prefix = Some(PathBuf::from("/d/claude/bin"));
         let spec = claude_node_spec("/bin/zsh", None, &l);

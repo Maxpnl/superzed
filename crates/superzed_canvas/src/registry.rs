@@ -1,6 +1,5 @@
-//! Registro dei canvas aperti (uno per workspace) e instradamento delle notifiche
-//! del canale `notify` (la chiave del nodo dice progetto e sorgente) e delle attese del
-//! canale `wait`.
+//! Registro dei canvas aperti (uno per workspace) e instradamento delle attese del
+//! canale `wait` (la chiave del nodo dice quale canvas ha la chat).
 use crate::CanvasView;
 use gpui::{App, Entity, Global, WeakEntity};
 
@@ -28,15 +27,4 @@ pub fn route_wait(key: &str, payload: serde_json::Value, reply: superzed_ipc::Ip
         }
     }
     reply.send("error: this chat does not belong to an open project");
-}
-
-pub fn route_notify(key: &str, payload: serde_json::Value, cx: &mut App) {
-    let input = superzed_notifications::parse_notify_payload(&payload);
-    let origin = canvases(cx).into_iter().find_map(|c| c.update(cx, |c, cx| c.notification_origin(key, cx)));
-    let (project_root, source) = origin.unwrap_or((None, "external".to_string()));
-    if let Some(store) = superzed_notifications::NotificationStore::global(cx) {
-        store.update(cx, |s, cx| {
-            s.add(input.into_new(project_root, source), cx);
-        });
-    }
 }

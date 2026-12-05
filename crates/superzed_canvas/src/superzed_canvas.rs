@@ -1,7 +1,6 @@
 pub mod age;
 pub mod automation;
 pub mod automation_form;
-pub mod automations_layout;
 pub mod automations_node;
 pub mod canvas_view;
 pub mod commit_close;
@@ -37,8 +36,6 @@ use superzed_actions::{FocusCanvas, FocusEditor, NewNote};
 use workspace::Workspace;
 
 pub fn init(cx: &mut App) {
-    // le notifiche del canale `notify`: la chiave del nodo dice canvas e progetto
-    cx.set_global(superzed_sessions::store::NotifyRouter(crate::registry::route_notify));
     // le attese del canale `wait`: le apre il canvas della chat
     cx.set_global(superzed_sessions::store::WaitRouter(crate::registry::route_wait));
     cx.set_global(workspace::superzed_tabs::RenameTabHook(rename_project_tab));

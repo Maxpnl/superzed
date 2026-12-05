@@ -70,8 +70,8 @@ actions!(
         NewClaudeNodePick,
         /// Apre il picker dei prompt prefabbricati e crea una chat con il prompt scelto.
         NewClaudeNodeFromPrompt,
-        /// Focus sulla chat sopra: nel kanban la precedente della colonna, nelle
-        /// Automazioni la fascia precedente, fra i nodi liberi il piu' vicino verso l'alto.
+        /// Focus sulla chat sopra: nel kanban la precedente della colonna (anche in quella
+        /// delle Automazioni), fra i nodi liberi il piu' vicino verso l'alto.
         FocusChatUp,
         /// Focus sulla chat sotto (come `FocusChatUp`, verso il basso).
         FocusChatDown,
@@ -80,9 +80,9 @@ actions!(
         FocusChatLeft,
         /// Focus sulla chat a destra (come `FocusChatLeft`, verso destra).
         FocusChatRight,
-        /// Passa all'area successiva del canvas: kanban → Automazioni → nodi liberi.
+        /// Passa all'area successiva del canvas: kanban → nodi liberi.
         FocusNextArea,
-        /// Passa all'area precedente del canvas: kanban → nodi liberi → Automazioni.
+        /// Passa all'area precedente del canvas: nodi liberi → kanban.
         FocusPreviousArea,
         /// Apre il pannello Sessions con la sezione «Limits» aperta (clic sui limiti
         /// della status bar).
@@ -102,7 +102,7 @@ pub struct ActivateProjectTab(pub usize);
 #[action(namespace = superzed)]
 pub struct DeleteAccount(pub String);
 
-/// Mostra la vista n della sidebar: 1 file, 2 git, 3 sessioni, 4 ricerca, 5 notifiche, 6 fonti.
+/// Mostra la vista n della sidebar: 1 file, 2 git, 3 sessioni, 4 ricerca, 5 fonti.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = superzed)]
 pub struct SidebarView(pub usize);

@@ -62,13 +62,13 @@ Register as many Claude accounts as you have and superzed reads their quotas str
 
 ### From "done" to GitHub, with a review step
 
-<p align="center"><img src="assets/readme/done.svg" alt="Notifications panel with a Report ready card, and the Update GitHub review listing touched issues, a new issue and a summary before writing"></p>
+<p align="center"><img src="assets/readme/done.svg" alt="A chat in Done whose title bar says Report ready, and the Update GitHub review listing touched issues, a new issue and a summary before writing"></p>
 
 When a kanban chat reaches **Done**, superzed asks Claude for a short report: which issues it touched, what is blocking it, and a summary. Blockers become issues labelled `blocker`, whose first line says who they wait on (`Waiting on: alice`). You review everything in one dialog and edit titles and comments as needed. Nothing reaches GitHub until you press **Write to GitHub**. The repository comes from the `origin` remote: no project board and no extra configuration.
 
-### Notifications and waits Claude can raise
+### Waits Claude can raise
 
-Every chat has `superzed-notify` and `superzed-wait` on its `PATH`. With `superzed-notify` Claude (or a script, or an automation) raises a notification with a severity, a summary and details; **Resolve** opens a new chat in the kanban that already knows what the notification is about. With `superzed-wait --on me --title "…"` a chat that cannot go on without a person (a missing credential, a go-ahead, another team's answer) opens a `blocker` issue and gets its number back; a wait on you also raises a notification.
+Every chat has `superzed-wait` on its `PATH`. With `superzed-wait --on me --title "…"` a chat that cannot go on without a person (a missing credential, a go-ahead, another team's answer) opens a `blocker` issue and gets its number back; the Status node lists it.
 
 ### Status
 
@@ -76,7 +76,7 @@ Every chat has `superzed-notify` and `superzed-wait` on its `PATH`. With `superz
 
 ### Automations
 
-Schedule a prompt to run every morning, every few hours or once a week, in its own docked chat and on the account you pick (or the best one available). You can pause an automation, run it now or edit it. It waits for its chat to be free before starting.
+Schedule a prompt to run every morning, every few hours or once a week, in its own chat in the first column of the kanban and on the account you pick (or the best one available). You can pause an automation, run it now or edit it. It waits for its chat to be free before starting.
 
 ### Prompt library
 
@@ -100,7 +100,7 @@ Hold `cmd` for a moment to see all of them.
 | `cmd-shift-←/→` | Move the chat to the previous / next column |
 | `cmd-g` | Mark a chat golden |
 | `cmd-shift-w` | Close idle chats |
-| `cmd-1` … `cmd-6` | Files, Git, Sessions, Search, Notifications, Sources |
+| `cmd-1` … `cmd-5` | Files, Git, Sessions, Search, Sources |
 | `ctrl-1` … `ctrl-9` · `ctrl-tab` | Switch project tab |
 | `cmd-+` / `cmd--` / `cmd-0` | Zoom the canvas |
 

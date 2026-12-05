@@ -47,7 +47,7 @@ pub struct HookEnv {
     pub socket: PathBuf,
     pub token: String,
     pub settings: PathBuf,
-    /// Cartella di `superzed-notify`, messa davanti al `PATH` delle chat.
+    /// Cartella di `superzed-wait`, messa davanti al `PATH` delle chat.
     pub bin_dir: PathBuf,
 }
 
@@ -58,7 +58,7 @@ pub struct ClaudeLaunch {
     pub env: Vec<(String, String)>,
     /// Id con cui parte la sessione (ripresa o nuova).
     pub session_id: String,
-    /// Cartella da mettere davanti al `PATH` del nodo (quella di `superzed-notify`).
+    /// Cartella da mettere davanti al `PATH` del nodo (quella di `superzed-wait`).
     pub path_prefix: Option<PathBuf>,
     /// Account non di sistema: `CLAUDE_CONFIG_DIR` del nodo (lo imposta il canvas).
     pub config_dir: Option<PathBuf>,
@@ -81,10 +81,6 @@ pub fn claude_launch(
         env.push(("SUPERZED_NODE".to_string(), node_key.to_string()));
         env.push(("SUPERZED_HOOK_SOCK".to_string(), h.socket.to_string_lossy().into_owned()));
         env.push(("SUPERZED_HOOK_TOKEN".to_string(), h.token.clone()));
-        env.push((
-            "SUPERZED_NOTIFY".to_string(),
-            h.bin_dir.join(crate::hook_files::NOTIFY_SCRIPT).to_string_lossy().into_owned(),
-        ));
         path_prefix = Some(h.bin_dir.clone());
         if let Some(sl) = user_statusline {
             env.push(("SUPERZED_USER_STATUSLINE".to_string(), sl));
@@ -189,7 +185,6 @@ mod tests {
                 ("SUPERZED_NODE".to_string(), "key-1".to_string()),
                 ("SUPERZED_HOOK_SOCK".to_string(), "/data dir/superzed.sock".to_string()),
                 ("SUPERZED_HOOK_TOKEN".to_string(), "tok".to_string()),
-                ("SUPERZED_NOTIFY".to_string(), "/data dir/claude/bin/superzed-notify".to_string()),
                 ("SUPERZED_USER_STATUSLINE".to_string(), "my-status".to_string()),
             ]
         );
@@ -199,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_puts_the_notify_script_on_path() {
+    fn launch_puts_the_scripts_dir_on_path() {
         let l = claude_launch(Some(&hooks()), "k", None, |_| false, || "n".into(), None, None);
         assert_eq!(l.path_prefix.as_deref(), Some(Path::new("/data dir/claude/bin")));
         let l = claude_launch(None, "k", None, |_| false, || "n".into(), None, None);

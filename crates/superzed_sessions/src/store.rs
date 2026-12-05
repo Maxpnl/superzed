@@ -205,8 +205,8 @@ impl SessionStore {
                     cx.emit(SessionEvent::RateLimits { key: msg.node_key.clone() });
                 }
             }
-            // notifiche e attese vanno ai loro router (arrivano qui solo chiamando `apply` direttamente)
-            Channel::Notify | Channel::Wait => return,
+            // le attese vanno al loro router (arrivano qui solo chiamando `apply` direttamente)
+            Channel::Wait => return,
         }
         if msg.channel == Channel::Hook {
             log::debug!(
@@ -265,17 +265,12 @@ pub fn is_interrupt_key(keystroke: &gpui::Keystroke) -> bool {
     }
 }
 
-/// Destinatario dei messaggi del canale `notify` (lo registra il crate del canvas, che
-/// sa di quale progetto e' la chiave del nodo).
-pub struct NotifyRouter(pub fn(&str, serde_json::Value, &mut App));
-impl Global for NotifyRouter {}
-
 /// Destinatario dei messaggi del canale `wait`: deve rispondere sul `IpcReply`
 /// (`ok #<numero> <url>` oppure `error: <messaggio>`).
 pub struct WaitRouter(pub fn(&str, serde_json::Value, IpcReply, &mut App));
 impl Global for WaitRouter {}
 
-/// Un messaggio dal socket: notifiche e attese ai router, il resto allo store.
+/// Un messaggio dal socket: le attese al router, il resto allo store.
 pub fn dispatch(msg: IpcMessage, store: &Entity<SessionStore>, cx: &mut App) {
     if msg.channel == Channel::Wait {
         let Some(reply) = msg.reply else {
@@ -285,13 +280,6 @@ pub fn dispatch(msg: IpcMessage, store: &Entity<SessionStore>, cx: &mut App) {
         match cx.try_global::<WaitRouter>().map(|r| r.0) {
             Some(route) => route(&msg.node_key, msg.payload, reply, cx),
             None => reply.send("error: superzed cannot take waits right now"),
-        }
-        return;
-    }
-    if msg.channel == Channel::Notify {
-        match cx.try_global::<NotifyRouter>().map(|r| r.0) {
-            Some(route) => route(&msg.node_key, msg.payload, cx),
-            None => log::warn!("superzed: notification from {} has no recipient", msg.node_key),
         }
         return;
     }
@@ -358,24 +346,6 @@ mod tests {
 
     fn msg(key: &str, channel: Channel, payload: serde_json::Value) -> IpcMessage {
         IpcMessage { channel, node_key: key.into(), payload, reply: None }
-    }
-
-    #[gpui::test]
-    fn notify_messages_go_to_the_router_not_the_store(cx: &mut TestAppContext) {
-        thread_local! { static ROUTED: std::cell::RefCell<Vec<(String, serde_json::Value)>> = Default::default(); }
-        fn route(key: &str, payload: serde_json::Value, _: &mut App) {
-            ROUTED.with(|r| r.borrow_mut().push((key.to_string(), payload)));
-        }
-        let store = cx.update(|cx| init_test(cx, "/tmp/cfg".into(), None));
-        store.update(cx, |s, cx| s.register("k1".into(), "a".into(), None, crate::Phase::New, Default::default(), cx));
-        cx.update(|cx| {
-            dispatch(msg("k1", Channel::Notify, serde_json::json!({"title": "senza router"})), &store, cx);
-            cx.set_global(NotifyRouter(route));
-            dispatch(msg("k1", Channel::Notify, serde_json::json!({"title": "x"})), &store, cx);
-            dispatch(msg("k1", Channel::Hook, serde_json::json!({"hook_event_name": "UserPromptSubmit"})), &store, cx);
-        });
-        ROUTED.with(|r| assert_eq!(*r.borrow(), vec![("k1".to_string(), serde_json::json!({"title": "x"}))]));
-        assert_eq!(store.read_with(cx, |s, _| s.get("k1").unwrap().state.clone()), SessionState::Working, "l'hook arriva allo store");
     }
 
     #[gpui::test]

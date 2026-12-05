@@ -26,7 +26,6 @@ paths.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smol.workspace = true
-superzed_notifications.workspace = true
 url.workspace = true
 util.workspace = true
 

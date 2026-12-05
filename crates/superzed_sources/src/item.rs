@@ -3,7 +3,15 @@ use chrono::{DateTime, Utc};
 use gpui::{App, Task};
 use std::collections::BTreeMap;
 
-pub use superzed_notifications::Severity;
+/// Gravita' di un elemento, dal meno al piu' grave (l'ordine e' anche l'`Ord`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Severity {
+    Note,
+    Info,
+    Warning,
+    Error,
+    Critical,
+}
 
 /// Caratteri massimi del contesto passato a una chat claude (argomento della riga di comando).
 pub const CONTEXT_MAX_CHARS: usize = 8000;

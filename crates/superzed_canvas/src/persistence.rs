@@ -1,3 +1,4 @@
+use crate::kanban_layout;
 use crate::model::{DockKind, NodeFrame, NodeId, NodeKind};
 use anyhow::Context as _;
 use fs::{Fs, RenameOptions};
@@ -62,14 +63,25 @@ fn is_removed_node(value: &serde_json::Value) -> bool {
     value.get("kind").and_then(|k| k.as_str()) == Some("mail")
 }
 
+/// La sezione Automazioni era un nodo a parte, sotto il kanban; ora e' la prima colonna
+/// del kanban e il suo nodo si scarta (le chat restano agganciate, `dock: automations`).
+fn is_automations_section(value: &serde_json::Value) -> bool {
+    value.get("kind").and_then(|k| k.as_str()) == Some("automations")
+}
+
 impl TryFrom<RawProjectFile> for ProjectFile {
     type Error = String;
 
     fn try_from(raw: RawProjectFile) -> Result<Self, String> {
         let mut nodes = Vec::new();
         let mut foreign_nodes = Vec::new();
+        let mut had_automations_section = false;
         for (ix, value) in raw.nodes.into_iter().enumerate() {
             if is_removed_node(&value) {
+                continue;
+            }
+            if is_automations_section(&value) {
+                had_automations_section = true;
                 continue;
             }
             match serde_json::from_value::<NodeRecord>(value.clone()) {
@@ -77,6 +89,12 @@ impl TryFrom<RawProjectFile> for ProjectFile {
                 Err(_) if is_foreign_node(&value) => foreign_nodes.push(value),
                 Err(e) => return Err(format!("node {}: {e}", ix + 1)),
             }
+        }
+        // la colonna nuova si aggiunge a sinistra: le colonne delle fasi restano dov'erano
+        if had_automations_section
+            && let Some(kanban) = nodes.iter_mut().find(|n| n.kind == NodeKind::Kanban)
+        {
+            kanban.origin[0] -= kanban_layout::column_width(kanban_layout::chat_size_from_data(&kanban.data));
         }
         Ok(ProjectFile {
             version: raw.version,
@@ -417,12 +435,27 @@ mod tests {
         assert!(text.contains(r#""dock":"kanban""#), "{text}");
         assert!(!text.contains("in_kanban"), "si scrive solo dock");
         let a = parse_project_file(r#"{"version":1,"nodes":[
-            {"id":2,"kind":"automations","origin":[0,0],"size":[10,10],"title":"automazioni"},
             {"id":3,"kind":"claude","origin":[0,0],"size":[10,10],"title":"x","dock":"automations"}]}"#).unwrap();
-        assert_eq!(a.nodes[0].kind, NodeKind::Automations);
-        assert_eq!(a.nodes[1].to_frame().dock, Some(DockKind::Automations));
+        assert_eq!(a.nodes[0].to_frame().dock, Some(DockKind::Automations));
         let free = parse_project_file(r#"{"version":1,"nodes":[{"id":4,"kind":"shell","origin":[0,0],"size":[10,10],"title":"s"}]}"#).unwrap();
         assert_eq!(free.nodes[0].to_frame().dock, None);
+    }
+
+    // La sezione Automazioni di una versione precedente: il suo nodo si scarta e il kanban
+    // si sposta a sinistra di una colonna, cosi' le fasi restano dov'erano.
+    #[test]
+    fn the_old_automations_section_becomes_the_first_kanban_column() {
+        let file = parse_project_file(r#"{"version":1,"nodes":[
+            {"id":1,"kind":"kanban","origin":[100,50],"size":[10,10],"title":"kanban","data":{"chat_size":[500.0,300.0]}},
+            {"id":2,"kind":"automations","origin":[100,900],"size":[10,10],"title":"automations"},
+            {"id":3,"kind":"claude","origin":[0,0],"size":[10,10],"title":"x","dock":"automations"}]}"#)
+        .unwrap();
+        assert_eq!(file.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), [1, 3]);
+        assert!(file.foreign_nodes.is_empty());
+        assert_eq!(file.nodes[0].origin, [100. - 532., 50.]);
+        assert_eq!(file.nodes[1].to_frame().dock, Some(DockKind::Automations));
+        let again = parse_project_file(&serde_json::to_string(&file).unwrap()).unwrap();
+        assert_eq!(again.nodes[0].origin, [100. - 532., 50.], "una volta sola");
     }
 
     // Revisione del Task 7: un `dock` sconosciuto (di una versione futura o rovinato)

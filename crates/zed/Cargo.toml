@@ -203,7 +203,6 @@ snippets_ui.workspace = true
 superzed_actions.workspace = true
 superzed_canvas.workspace = true
 # superzed: notifiche (sottoprogetto 6)
-superzed_notifications.workspace = true
 # superzed: account claude (sottoprogetto 3)
 superzed_accounts.workspace = true
 # superzed: fonti esterne (sottoprogetto 5A)

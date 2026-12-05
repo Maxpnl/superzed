@@ -98,7 +98,7 @@ pub fn new_source_panel_from_picker(ws: &mut Workspace, window: &mut Window, cx:
     };
     if choices.is_empty() {
         ws.show_toast(
-            Toast::new(NotificationId::named("superzed-no-sources".into()), "No sources configured: add one in the Sources view (cmd-6)"),
+            Toast::new(NotificationId::named("superzed-no-sources".into()), "No sources configured: add one in the Sources view (cmd-5)"),
             cx,
         );
         return;

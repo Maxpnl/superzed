@@ -1,10 +1,10 @@
 //! Navigazione da tastiera tra le chat (cmd+frecce, cmd-alt-destra/sinistra).
 //!
-//! Il canvas ha tre aree: il kanban (chat agganciate), le Automazioni (chat delle fasce)
-//! e i nodi liberi (tutto il resto tranne i contenitori). Le frecce si muovono dentro
-//! l'area del nodo con il focus (o selezionato); cmd-alt-destra/sinistra cambiano area.
-//! Un'area esiste se ha chat, o (per kanban/Automazioni) se il suo contenitore e' sul
-//! canvas anche senza chat (Task 14): entrandoci senza chat si atterra sul contenitore.
+//! Il canvas ha due aree: il kanban (chat agganciate: la colonna delle Automazioni e le
+//! colonne delle fasi) e i nodi liberi (tutto il resto tranne il kanban). Le frecce si
+//! muovono dentro l'area del nodo con il focus (o selezionato); cmd-alt-destra/sinistra
+//! cambiano area. Il kanban esiste anche senza chat se e' sul canvas (Task 14):
+//! entrandoci senza chat si atterra sul kanban.
 //! La scelta del vicino e' fatta da funzioni pure; `CanvasView` ci mette le posizioni,
 //! il focus e lo spostamento della viewport.
 use super::*;
@@ -17,13 +17,12 @@ const NAV_PAN_STEPS: u32 = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Area {
     Kanban,
-    Automations,
     Free,
 }
 
 impl Area {
     /// Ordine del ciclo di `FocusNextArea`.
-    pub const ORDER: [Area; 3] = [Area::Kanban, Area::Automations, Area::Free];
+    pub const ORDER: [Area; 2] = [Area::Kanban, Area::Free];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,15 +34,15 @@ pub enum Direction {
 }
 
 /// Area di partenza quando niente ha il focus o e' selezionato: la prima non vuota
-/// nell'ordine Kanban -> Automazioni -> Liberi, il kanban se sono tutte vuote (cosi'
+/// nell'ordine Kanban -> Liberi, il kanban se sono tutte vuote (cosi'
 /// cmd+freccia e il ciclo di area restano senza effetto, come prima di questa scelta).
 pub fn default_area(has_nodes: impl Fn(Area) -> bool) -> Area {
     Area::ORDER.into_iter().find(|a| has_nodes(*a)).unwrap_or(Area::Kanban)
 }
 
-/// Se un'area esiste nel ciclo (Task 14): il kanban e le Automazioni esistono anche a
-/// zero chat quando il loro contenitore e' sul canvas, non solo con chat agganciate; i
-/// nodi liberi solo se ce ne sono (non hanno un contenitore).
+/// Se un'area esiste nel ciclo (Task 14): il kanban esiste anche a zero chat quando e'
+/// sul canvas, non solo con chat agganciate; i nodi liberi solo se ce ne sono (non hanno
+/// un contenitore).
 pub fn area_exists(area: Area, members: usize, has_container: bool) -> bool {
     members > 0 || (has_container && area != Area::Free)
 }
@@ -58,8 +57,8 @@ pub fn cycle_area(current: Area, forward: bool, has_nodes: impl Fn(Area) -> bool
         .find(|a| has_nodes(*a))
 }
 
-/// Vicino nel kanban. `columns`: le colonne in ordine di fase, ognuna con le sue chat
-/// dall'alto in basso (id, centro verticale). Su/giu' nella colonna senza giro ai bordi;
+/// Vicino nel kanban. `columns`: le colonne da sinistra (le Automazioni, poi le fasi),
+/// ognuna con le sue chat dall'alto in basso (id, centro verticale). Su/giu' nella colonna senza giro ai bordi;
 /// sinistra/destra alla colonna adiacente non vuota, alla chat con il centro verticale
 /// piu' vicino (a parita' la piu' in alto).
 pub fn kanban_neighbor(columns: &[Vec<(NodeId, f32)>], current: NodeId, dir: Direction) -> Option<NodeId> {
@@ -87,25 +86,13 @@ pub fn kanban_neighbor(columns: &[Vec<(NodeId, f32)>], current: NodeId, dir: Dir
 /// Dove va il focus chiudendo la chat `closed`, scelto prima della chiusura sull'ordine
 /// delle colonne com'era: la successiva nella colonna, altrimenti la precedente; se era
 /// l'unica, la piu' vicina in altezza nella colonna non vuota piu' vicina, prima a destra
-/// poi a sinistra; `None` se non resta nessuna chat. Per le Automazioni le fasce sono
-/// un'unica colonna.
+/// poi a sinistra; `None` se non resta nessuna chat.
 pub fn neighbor_after_close(columns: &[Vec<(NodeId, f32)>], closed: NodeId) -> Option<NodeId> {
     // giu'/su trovano solo la successiva/precedente; destra/sinistra servono solo se era
     // l'unica della colonna
     [Direction::Down, Direction::Up, Direction::Right, Direction::Left]
         .into_iter()
         .find_map(|dir| kanban_neighbor(columns, closed, dir))
-}
-
-/// Vicino nelle Automazioni: su/giu' la fascia precedente/successiva (in ordine di
-/// layout); sinistra/destra niente.
-pub fn band_neighbor(bands: &[NodeId], current: NodeId, dir: Direction) -> Option<NodeId> {
-    let ix = bands.iter().position(|id| *id == current)?;
-    match dir {
-        Direction::Up => ix.checked_sub(1).map(|i| bands[i]),
-        Direction::Down => bands.get(ix + 1).copied(),
-        Direction::Left | Direction::Right => None,
-    }
 }
 
 /// Vicino fra i nodi liberi (id, centro): candidati i nodi il cui centro sta nel
@@ -165,24 +152,26 @@ impl CanvasView {
             .map(|f| f.id)
     }
 
-    /// Area di un nodo: il contenitore e le sue chat stanno nella sua area.
+    /// Area di un nodo: il kanban e le sue chat stanno nella sua area.
     fn area_of(&self, id: NodeId) -> Area {
         match self.model.frame(id).map(|f| (f.kind, f.dock)) {
-            Some((NodeKind::Kanban, _) | (_, Some(DockKind::Kanban))) => Area::Kanban,
-            Some((NodeKind::Automations, _) | (_, Some(DockKind::Automations))) => Area::Automations,
+            Some((NodeKind::Kanban, _) | (_, Some(_))) => Area::Kanban,
             _ => Area::Free,
         }
     }
 
-    /// Colonne del kanban in ordine di fase, ognuna dall'alto (id, centro verticale).
+    /// Colonne del kanban da sinistra (le Automazioni, poi le fasi), ognuna dall'alto
+    /// (id, centro verticale).
     fn kanban_columns(&self, cx: &App) -> Vec<Vec<(NodeId, f32)>> {
-        let mut columns = vec![Vec::new(); superzed_sessions::Phase::ALL.len()];
+        let mut columns = vec![Vec::new(); kanban_layout::COLUMNS];
+        let center = |id: NodeId| self.model.frame(id).map(|f| (id, f.origin.y + f.size.height / 2.));
+        columns[0] = self.dock_members(DockKind::Automations).into_iter().filter_map(center).collect();
         let mut chats = self.docked_chats(cx);
         chats.sort_by_key(|(id, _)| *id);
         for (id, phase) in chats {
-            let col = superzed_sessions::Phase::ALL.iter().position(|p| *p == phase).unwrap_or(0);
-            if let Some(f) = self.model.frame(id) {
-                columns[col].push((id, f.origin.y + f.size.height / 2.));
+            let col = 1 + superzed_sessions::Phase::ALL.iter().position(|p| *p == phase).unwrap_or(0);
+            if let Some(chat) = center(id) {
+                columns[col].push(chat);
             }
         }
         for column in &mut columns {
@@ -191,25 +180,24 @@ impl CanvasView {
         columns
     }
 
-    /// Nodi liberi (id, centro), in ordine di id: tutti tranne i contenitori e le chat
+    /// Nodi liberi (id, centro), in ordine di id: tutti tranne il kanban e le chat
     /// agganciate.
     fn free_nodes(&self) -> Vec<(NodeId, Point<f32>)> {
         let mut nodes: Vec<_> = self
             .model
             .frames()
             .iter()
-            .filter(|f| f.dock.is_none() && !matches!(f.kind, NodeKind::Kanban | NodeKind::Automations))
+            .filter(|f| f.dock.is_none() && f.kind != NodeKind::Kanban)
             .map(|f| (f.id, point(f.origin.x + f.size.width / 2., f.origin.y + f.size.height / 2.)))
             .collect();
         nodes.sort_by_key(|(id, _)| *id);
         nodes
     }
 
-    /// Nodi di un'area su cui si puo' andare (il contenitore no).
+    /// Nodi di un'area su cui si puo' andare (il kanban no).
     fn area_members(&self, area: Area, cx: &App) -> Vec<NodeId> {
         match area {
             Area::Kanban => self.kanban_columns(cx).into_iter().flatten().map(|(id, _)| id).collect(),
-            Area::Automations => self.dock_members(DockKind::Automations),
             Area::Free => self.free_nodes().into_iter().map(|(id, _)| id).collect(),
         }
     }
@@ -217,21 +205,20 @@ impl CanvasView {
     /// Il contenitore dell'area (nessuno per i nodi liberi), se e' sul canvas.
     fn area_container(&self, area: Area) -> Option<NodeId> {
         match area {
-            Area::Kanban => self.container_node(DockKind::Kanban),
-            Area::Automations => self.container_node(DockKind::Automations),
+            Area::Kanban => self.kanban_node(),
             Area::Free => None,
         }
     }
 
-    /// Se l'area esiste nel ciclo (Task 14): sue chat, o il contenitore su canvas per
-    /// kanban/Automazioni anche a zero chat.
+    /// Se l'area esiste nel ciclo (Task 14): sue chat, o il kanban sul canvas anche a
+    /// zero chat.
     fn has_area(&self, area: Area, cx: &App) -> bool {
         area_exists(area, self.area_members(area, cx).len(), self.area_container(area).is_some())
     }
 
     /// Dove si arriva entrando in un'area: l'ultimo nodo con il focus li' (se c'e'
-    /// ancora), altrimenti la prima chat del kanban, la prima fascia, il contenitore
-    /// se non ha chat (Task 14), o il nodo libero piu' vicino al centro della viewport.
+    /// ancora), altrimenti la prima chat del kanban, il kanban se non ha chat (Task 14), o
+    /// il nodo libero piu' vicino al centro della viewport.
     fn area_entry(&self, area: Area, cx: &App) -> Option<NodeId> {
         let members = self.area_members(area, cx);
         if let Some(last) = self.nav_last.get(&area)
@@ -240,7 +227,16 @@ impl CanvasView {
             return Some(*last);
         }
         match area {
-            Area::Kanban | Area::Automations => members.first().copied().or_else(|| self.area_container(area)),
+            // le fasi prima delle Automazioni: e' li' che si lavora
+            Area::Kanban => self
+                .kanban_columns(cx)
+                .into_iter()
+                .skip(1)
+                .flatten()
+                .map(|(id, _)| id)
+                .next()
+                .or_else(|| members.first().copied())
+                .or_else(|| self.area_container(area)),
             Area::Free => nearest_to(&self.free_nodes(), self.viewport.to_canvas(self.local_center())),
         }
     }
@@ -254,7 +250,6 @@ impl CanvasView {
             None => self.area_entry(area, cx),
             Some(id) => match area {
                 Area::Kanban => kanban_neighbor(&self.kanban_columns(cx), id, dir),
-                Area::Automations => band_neighbor(&self.dock_members(DockKind::Automations), id, dir),
                 Area::Free => directional_neighbor(&self.free_nodes(), id, dir),
             },
         };
@@ -282,8 +277,7 @@ impl CanvasView {
     }
 
     /// Chat su cui atterrare dopo aver chiuso `ids` (da calcolare prima della chiusura):
-    /// solo per una singola chat del kanban o delle Automazioni con il focus o
-    /// selezionata; `None` negli altri casi (focus al canvas come prima).
+    /// solo per una singola chat del kanban con il focus o selezionata; `None` negli altri casi (focus al canvas come prima).
     pub(super) fn landing_after_close(&self, ids: &[NodeId], window: &Window, cx: &App) -> Option<NodeId> {
         let [id] = ids else {
             return None;
@@ -293,9 +287,6 @@ impl CanvasView {
         }
         let columns = match self.area_of(*id) {
             Area::Kanban => self.kanban_columns(cx),
-            Area::Automations => {
-                vec![self.dock_members(DockKind::Automations).into_iter().map(|id| (id, 0.)).collect()]
-            }
             Area::Free => return None,
         };
         neighbor_after_close(&columns, *id)
@@ -363,7 +354,6 @@ pub(super) mod tests {
     use superzed_sessions::Phase;
 
     const K: Area = Area::Kanban;
-    const A: Area = Area::Automations;
     const F: Area = Area::Free;
 
     fn n(id: u64) -> NodeId {
@@ -373,54 +363,35 @@ pub(super) mod tests {
     #[test]
     fn default_area_is_the_first_non_empty_one_in_order() {
         assert_eq!(default_area(|_| true), K, "kanban ha nodi: si parte li'");
-        assert_eq!(default_area(|a| a != K), A, "kanban vuoto: si parte dalle Automazioni");
         assert_eq!(default_area(|a| a == F), F, "solo i nodi liberi: si parte li'");
         assert_eq!(default_area(|_| false), K, "tutte vuote: kanban di default (nessun effetto)");
     }
 
-    // Task 14: un'area con il contenitore sul canvas esiste anche a zero chat; i nodi
-    // liberi non hanno un contenitore, contano solo le chat.
+    // Task 14: il kanban sul canvas esiste anche a zero chat; i nodi liberi non hanno un
+    // contenitore, contano solo i nodi.
     #[test]
-    fn area_exists_counts_the_container_even_without_chats() {
-        assert!(area_exists(A, 0, true), "Automazioni: contenitore sul canvas ma 0 chat");
-        assert!(!area_exists(A, 0, false), "Automazioni: ne' chat ne' contenitore");
-        assert!(area_exists(K, 3, false), "kanban con chat: esiste comunque");
-        assert!(area_exists(K, 3, true), "kanban con chat e contenitore: esiste");
+    fn area_exists_counts_the_kanban_even_without_chats() {
+        assert!(area_exists(K, 0, true), "kanban sul canvas ma 0 chat");
+        assert!(!area_exists(K, 0, false), "ne' chat ne' kanban");
+        assert!(area_exists(K, 3, true), "kanban con chat: esiste");
         assert!(!area_exists(F, 0, true), "i nodi liberi non hanno un contenitore: il flag non conta");
-        assert!(area_exists(F, 2, false), "i nodi liberi contano solo le chat/i nodi");
-    }
-
-    // Task 14: cycle_area/default_area con un has_nodes che riflette la nuova regola
-    // (chat, o contenitore per kanban/Automazioni) includono l'area vuota col
-    // contenitore e continuano a saltare quella davvero assente.
-    #[test]
-    fn cycle_and_default_area_include_a_container_only_area() {
-        // kanban con chat; Automazioni: contenitore ma 0 chat; liberi vuoti
-        let with_container = |a: Area| area_exists(a, if a == K { 3 } else { 0 }, a == A);
-        assert_eq!(default_area(with_container), K);
-        assert_eq!(cycle_area(K, true, with_container), Some(A), "le Automazioni contano anche senza chat");
-        assert_eq!(cycle_area(A, true, with_container), Some(K), "i liberi restano vuoti: saltati, si torna al kanban");
-        // stessa scena ma senza il contenitore delle Automazioni: tornano a essere saltate
-        let without_container = |a: Area| area_exists(a, if a == K { 3 } else { 0 }, false);
-        assert_eq!(cycle_area(K, true, without_container), None, "nessun'altra area esiste: niente");
+        assert!(area_exists(F, 2, false), "i nodi liberi contano solo i nodi");
     }
 
     #[test]
     fn areas_cycle_skipping_the_empty_ones() {
         let all = |_: Area| true;
-        assert_eq!(cycle_area(K, true, all), Some(A));
-        assert_eq!(cycle_area(A, true, all), Some(F));
+        assert_eq!(cycle_area(K, true, all), Some(F));
         assert_eq!(cycle_area(F, true, all), Some(K), "si torna al kanban");
         assert_eq!(cycle_area(K, false, all), Some(F));
-        assert_eq!(cycle_area(F, false, all), Some(A));
-        let no_automations = |a: Area| a != A;
-        assert_eq!(cycle_area(K, true, no_automations), Some(F), "Automazioni vuote: saltate");
-        assert_eq!(cycle_area(F, false, no_automations), Some(K));
+        assert_eq!(cycle_area(F, false, all), Some(K));
         assert_eq!(cycle_area(K, true, |a| a == K), None, "solo il kanban ha nodi: niente");
         assert_eq!(cycle_area(K, true, |_| false), None);
         // l'area corrente vuota (nessun focus: kanban) passa comunque alle altre
         assert_eq!(cycle_area(K, true, |a| a == F), Some(F));
-        assert_eq!(cycle_area(K, false, |a| a == A), Some(A));
+        // un kanban vuoto sul canvas conta: dai nodi liberi ci si torna
+        let empty_kanban = |a: Area| area_exists(a, if a == F { 2 } else { 0 }, a == K);
+        assert_eq!(cycle_area(F, true, empty_kanban), Some(K));
     }
 
     // New: 1 (y 100), 2 (y 700); Brainstorm vuota; Spec: 3 (y 100), 4 (y 700), 5 (y 1300);
@@ -477,23 +448,7 @@ pub(super) mod tests {
         assert_eq!(neighbor_after_close(&both, n(2)), Some(n(4)), "prima a destra, alla stessa altezza");
         assert_eq!(neighbor_after_close(&[vec![], vec![(n(7), 100.)], vec![]], n(7)), None, "kanban vuoto");
         assert_eq!(neighbor_after_close(&c, n(99)), None, "non nel kanban");
-        // Automazioni: un'unica colonna di fasce
-        let bands = [vec![(n(3), 0.), (n(7), 0.), (n(9), 0.)]];
-        assert_eq!(neighbor_after_close(&bands, n(7)), Some(n(9)));
-        assert_eq!(neighbor_after_close(&bands, n(9)), Some(n(7)));
-        assert_eq!(neighbor_after_close(&[vec![(n(3), 0.)]], n(3)), None, "ultima fascia: canvas");
-    }
-
-    #[test]
-    fn automations_up_down_move_between_bands() {
-        let bands = [n(3), n(7), n(9)];
-        assert_eq!(band_neighbor(&bands, n(7), Direction::Down), Some(n(9)));
-        assert_eq!(band_neighbor(&bands, n(7), Direction::Up), Some(n(3)));
-        assert_eq!(band_neighbor(&bands, n(9), Direction::Down), None);
-        assert_eq!(band_neighbor(&bands, n(3), Direction::Up), None);
-        assert_eq!(band_neighbor(&bands, n(7), Direction::Left), None, "sinistra/destra niente");
-        assert_eq!(band_neighbor(&bands, n(7), Direction::Right), None);
-        assert_eq!(band_neighbor(&bands, n(1), Direction::Down), None);
+        assert_eq!(neighbor_after_close(&[vec![(n(3), 0.)]], n(3)), None, "ultima chat: canvas");
     }
 
     #[test]
@@ -715,8 +670,11 @@ pub(super) mod tests {
         close_all(&canvas, cx);
     }
 
+    // Le Automazioni sono la prima colonna del kanban: cmd-sinistra dalla prima colonna di
+    // fase con chat ci arriva, cmd-destra torna indietro, e senza niente a fuoco si parte
+    // comunque da una chat delle fasi.
     #[gpui::test]
-    async fn cmd_alt_right_goes_to_automations_and_back(cx: &mut TestAppContext) {
+    async fn cmd_left_reaches_the_automations_column_and_cmd_right_comes_back(cx: &mut TestAppContext) {
         let (canvas, chats, cx) = kanban_2_0_2(cx).await;
         canvas.update_in(cx, |c, window, cx| {
             c.test_claude_pty = Some(zsh_spec());
@@ -728,140 +686,26 @@ pub(super) mod tests {
         });
         cx.run_until_parked();
         let automation = canvas.read_with(cx, |c, _| *c.automations.keys().next().unwrap());
-        focus_chat(&canvas, chats[3], cx);
-        keys(cx, "cmd-alt-right");
-        assert!(terminal_focused(&canvas, automation, cx), "prima fascia delle Automazioni");
+        focus_chat(&canvas, chats[0], cx);
+        keys(cx, "cmd-left");
+        assert!(terminal_focused(&canvas, automation, cx), "la colonna delle Automazioni e' a sinistra delle fasi");
         assert_eq!(selected(&canvas, cx), vec![automation]);
-        // nodi liberi vuoti: saltati, si torna all'ultima chat del kanban
+        keys(cx, "cmd-left");
+        assert!(terminal_focused(&canvas, automation, cx), "prima colonna: niente");
+        keys(cx, "cmd-right");
+        assert!(terminal_focused(&canvas, chats[0], cx), "di nuovo nella prima colonna di fase con chat");
+        // nodi liberi assenti: il cambio area non ha dove andare
         keys(cx, "cmd-alt-right");
-        assert!(terminal_focused(&canvas, chats[3], cx), "ultima chat del kanban con il focus");
-        keys(cx, "cmd-alt-left");
-        assert!(terminal_focused(&canvas, automation, cx), "all'indietro: Automazioni");
-        close_all(&canvas, cx);
-    }
-
-    // Kanban rimosso (nessun contenitore: davvero assente), Automazioni con una fascia:
-    // senza focus ne' selezione cmd-freccia e il ciclo di area devono entrare dalle
-    // Automazioni, non restare fermi su un kanban che non esiste.
-    async fn empty_kanban_with_one_automation(
-        cx: &mut TestAppContext,
-    ) -> (Entity<CanvasView>, NodeId, &'static mut VisualTestContext) {
-        let (canvas, kanban, _chats, cx) = kanban_with_claude_chats(0, cx).await;
-        canvas.update(cx, |c, cx| c.remove_nodes(&[kanban], cx));
-        canvas.update_in(cx, |c, window, cx| {
-            c.test_claude_pty = Some(zsh_spec());
-            c.create_automation(
-                crate::automation::AutomationDraft { name: "Log".into(), schedule: "4h".into(), prompt: "Leggi".into(), account: None },
-                window,
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        let automation = canvas.read_with(cx, |c, _| *c.automations.keys().next().unwrap());
-        bind_real_keymap(cx);
-        // niente focus su un contenuto e niente selezione: solo il focus del canvas
+        assert!(terminal_focused(&canvas, chats[0], cx));
+        // niente a fuoco: si entra dalle fasi, non dalle Automazioni
         canvas.update_in(cx, |c, window, cx| {
             window.focus(&c.focus_handle, cx);
             c.model.clear_selection();
+            c.nav_last.clear();
         });
         redraw(cx);
-        (canvas, automation, cx)
-    }
-
-    #[gpui::test]
-    async fn cmd_right_with_nothing_focused_enters_automations_when_the_kanban_is_absent(cx: &mut TestAppContext) {
-        let (canvas, automation, cx) = empty_kanban_with_one_automation(cx).await;
         keys(cx, "cmd-right");
-        assert!(terminal_focused(&canvas, automation, cx), "kanban assente: si entra dalle Automazioni");
-        close_all(&canvas, cx);
-    }
-
-    // Con niente a fuoco l'area di default (le Automazioni, kanban assente) e' gia'
-    // "quella corrente": FocusNextArea cicla via da li' come farebbe da un nodo vero in
-    // quell'area, quindi con una sola area esistente non c'e' dove andare (niente, come
-    // gia' capita quando l'unica area con nodi e' quella con il focus).
-    #[gpui::test]
-    async fn cmd_alt_right_with_nothing_focused_is_a_noop_when_automations_is_the_only_existing_area(
-        cx: &mut TestAppContext,
-    ) {
-        let (canvas, automation, cx) = empty_kanban_with_one_automation(cx).await;
-        keys(cx, "cmd-alt-right");
-        assert!(!terminal_focused(&canvas, automation, cx), "nessun'altra area esiste: niente da raggiungere");
-        assert_eq!(selected(&canvas, cx), Vec::<NodeId>::new());
-        close_all(&canvas, cx);
-    }
-
-    // kanban assente, Automazioni E nodi liberi non vuoti: il ciclo deve partire dalle
-    // Automazioni (la prima area esistente), non dal kanban; FocusNextArea da li' va oltre,
-    // ai nodi liberi (differenza osservabile solo con due aree esistenti in gara).
-    #[gpui::test]
-    async fn cmd_alt_right_with_nothing_focused_cycles_from_the_default_area_not_from_the_kanban(
-        cx: &mut TestAppContext,
-    ) {
-        let (canvas, automation, cx) = empty_kanban_with_one_automation(cx).await;
-        probe(&canvas, 900, 100., 100., cx);
-        redraw(cx);
-        canvas.update_in(cx, |c, window, cx| {
-            window.focus(&c.focus_handle, cx);
-            c.model.clear_selection();
-        });
-        redraw(cx);
-        keys(cx, "cmd-alt-right");
-        assert_eq!(
-            selected(&canvas, cx),
-            vec![NodeId(900)],
-            "il ciclo parte dalle Automazioni (area di default) e va al prossimo: i nodi liberi"
-        );
-        assert!(!terminal_focused(&canvas, automation, cx));
-        close_all(&canvas, cx);
-    }
-
-    // Task 14: il kanban ha una chat (esiste), le Automazioni hanno il contenitore ma
-    // zero chat: il ciclo non le salta piu', atterra sul contenitore selezionato con il
-    // focus al canvas; da li' senza nodi liberi si torna al kanban, con nodi liberi ci si
-    // va, e cmd+freccia dentro l'area vuota non fa nulla.
-    async fn kanban_chat_and_empty_automations_container(
-        cx: &mut TestAppContext,
-    ) -> (Entity<CanvasView>, NodeId, NodeId, &'static mut VisualTestContext) {
-        let (canvas, _kanban, chats, cx) = kanban_with_claude_chats(1, cx).await;
-        canvas.update(cx, |c, cx| c.dock(chats[0], Phase::New, cx));
-        let automations = canvas.update(cx, |c, cx| c.ensure_container(DockKind::Automations, cx));
-        cx.run_until_parked();
-        bind_real_keymap(cx);
-        (canvas, chats[0], automations, cx)
-    }
-
-    #[gpui::test]
-    async fn cmd_alt_right_lands_on_the_empty_automations_container_and_back_to_the_kanban(
-        cx: &mut TestAppContext,
-    ) {
-        let (canvas, chat, automations, cx) = kanban_chat_and_empty_automations_container(cx).await;
-        focus_chat(&canvas, chat, cx);
-        keys(cx, "cmd-alt-right");
-        assert_eq!(selected(&canvas, cx), vec![automations], "il contenitore vuoto non e' saltato");
-        let canvas_focus = canvas.read_with(cx, |c, _| c.focus_handle.clone());
-        assert!(cx.update(|window, _| canvas_focus.is_focused(window)), "focus al canvas, non a un terminale");
-        // cmd+freccia dentro l'area vuota (il contenitore selezionato): niente
-        keys(cx, "cmd-right");
-        assert_eq!(selected(&canvas, cx), vec![automations], "nessuna chat nell'area: niente cambia");
-        // nessun nodo libero: il ciclo torna al kanban
-        keys(cx, "cmd-alt-right");
-        assert!(terminal_focused(&canvas, chat, cx), "nessun nodo libero: si torna alla chat del kanban");
-        close_all(&canvas, cx);
-    }
-
-    #[gpui::test]
-    async fn cmd_alt_right_from_the_empty_automations_container_goes_to_free_nodes_when_present(
-        cx: &mut TestAppContext,
-    ) {
-        let (canvas, chat, automations, cx) = kanban_chat_and_empty_automations_container(cx).await;
-        focus_chat(&canvas, chat, cx);
-        keys(cx, "cmd-alt-right");
-        assert_eq!(selected(&canvas, cx), vec![automations]);
-        probe(&canvas, 900, 100., 100., cx);
-        redraw(cx);
-        keys(cx, "cmd-alt-right");
-        assert_eq!(selected(&canvas, cx), vec![NodeId(900)], "nodi liberi presenti: il ciclo continua li'");
+        assert!(terminal_focused(&canvas, chats[0], cx), "la prima chat delle fasi");
         close_all(&canvas, cx);
     }
 

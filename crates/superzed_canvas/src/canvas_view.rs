@@ -1,4 +1,3 @@
-use crate::automations_layout;
 use crate::kanban_layout;
 use crate::model::{CanvasModel, DockKind, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, NodeFrame, NodeId, NodeKind, idle_chats};
 use crate::node::NodeContent;
@@ -37,7 +36,7 @@ mod scroll_route;
 mod shortcut_hints;
 pub use scroll_route::PAN_LATCH_MS;
 mod status;
-pub use status::{ChatRow, ChatState, STATUS_REFRESH, WAITING_SOURCE, WaitingState, chat_state};
+pub use status::{ChatRow, ChatState, STATUS_REFRESH, WaitingState, chat_state};
 
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const TERMINAL_SIZE: (f32, f32) = (640., 400.);
@@ -88,7 +87,7 @@ fn free_resizable(frame: &NodeFrame) -> bool {
     match frame.kind {
         NodeKind::Note | NodeKind::Status => true,
         NodeKind::Shell | NodeKind::Claude | NodeKind::Source => frame.dock.is_none(),
-        NodeKind::Kanban | NodeKind::Automations => false,
+        NodeKind::Kanban => false,
     }
 }
 
@@ -152,10 +151,10 @@ pub(crate) enum DragState {
     /// Resize di un nodo libero (`free_resizable`): la dimensione del frame segue il mouse
     /// (al minimo `min_free_size`).
     ResizeNode { id: NodeId, start_mouse: Point<Pixels>, start_size: Size<f32>, min: (f32, f32) },
-    /// Resize di un contenitore. `rows`: righe del
-    /// contenitore al mouse-down, cosi' la mappa dimensione del contenitore → dimensione
-    /// delle chat non cambia a meta' drag.
-    ResizeContainer { kind: DockKind, start_mouse: Point<Pixels>, start_size: Size<f32>, rows: usize },
+    /// Resize del kanban. `rows` e `automations`: righe delle fasi e chat delle Automazioni
+    /// al mouse-down, cosi' la mappa dimensione del kanban → dimensione delle chat non
+    /// cambia a meta' drag.
+    ResizeContainer { start_mouse: Point<Pixels>, start_size: Size<f32>, rows: usize, automations: usize },
 }
 
 /// Stato di un contenitore (kanban o Automazioni): dimensione delle sue chat e `data`
@@ -228,12 +227,13 @@ pub struct CanvasView {
     /// Un salvataggio chiesto mentre il file si caricava (scartato da `schedule_save`):
     /// si fa a fine caricamento (restore di un nodo claude con un id nuovo).
     save_after_load: bool,
-    /// La prossima chat claude creata da `open_terminal_with_spec` nasce agganciata a quel
-    /// contenitore: lo legge e lo azzera la chiamata stessa (`new_claude_in_kanban`).
+    /// La prossima chat claude creata da `open_terminal_with_spec` nasce agganciata al
+    /// kanban (in una fase o nelle Automazioni): lo legge e lo azzera la chiamata stessa
+    /// (`new_claude_in_kanban`).
     dock_next_claude: Option<DockKind>,
-    /// Stato dei contenitori presenti (al piu' uno per tipo per canvas): la dimensione
-    /// delle loro chat cambia con il resize e si salva nel loro `data` (`chat_size`).
-    pub(crate) containers: HashMap<DockKind, ContainerState>,
+    /// Stato del kanban, se c'e' (al piu' uno per canvas): la dimensione delle sue chat
+    /// cambia con il resize e si salva nel suo `data` (`chat_size`).
+    pub(crate) kanban_state: Option<ContainerState>,
     /// Definizione e stato delle chat agganciate alle Automazioni (Task 10).
     pub(crate) automations: HashMap<NodeId, AutomationRuntime>,
     /// Pipeline Fatto → GitHub delle chat del kanban (sottoprogetto 4).
@@ -270,9 +270,9 @@ pub struct CanvasView {
     last_attention: superzed_sessions::Attention,
     /// Tick delle automazioni (ogni `automation::TICK`).
     _automation_ticker: Task<()>,
-    /// Misure (dal rem) dell'ultimo layout dei contenitori: se al disegno il rem e'
-    /// cambiato senza passare dalle impostazioni (cmd-+ non salvato) si rifa' il layout.
-    layout_metrics: Option<(kanban_layout::Metrics, automations_layout::Metrics)>,
+    /// Misure (dal rem) dell'ultimo layout del kanban: se al disegno il rem e' cambiato
+    /// senza passare dalle impostazioni (cmd-+ non salvato) si rifa' il layout.
+    layout_metrics: Option<kanban_layout::Metrics>,
     /// Ultimo nodo raggiunto (o lasciato) per area con la navigazione da tastiera.
     nav_last: HashMap<navigation::Area, NodeId>,
     /// Spostamento animato della viewport verso la destinazione della navigazione.
@@ -313,7 +313,7 @@ impl CanvasView {
         let focus_handle = cx.focus_handle();
         // un key-up perso cambiando focus non deve lasciare lo spazio "premuto"
         let blur = cx.on_blur(&focus_handle, window, |this, _, _| this.space_held = false);
-        // nel registro dei canvas: le notifiche si instradano per chiave di nodo
+        // nel registro dei canvas: le attese si instradano per chiave di nodo
         let weak = cx.entity().downgrade();
         crate::registry::register(weak, cx);
         let mut this = Self {
@@ -342,7 +342,7 @@ impl CanvasView {
             mw_subscription: None,
             save_after_load: false,
             dock_next_claude: None,
-            containers: HashMap::default(),
+            kanban_state: None,
             automations: HashMap::default(),
             done_pipeline: Default::default(),
             status: Default::default(),
@@ -423,7 +423,7 @@ impl CanvasView {
             this._subscriptions.push(cx.observe(&store, |this, _, cx| {
                 cx.notify();
                 // una fase cambiata sposta la chat agganciata nella sua colonna
-                this.relayout_containers(cx);
+                this.relayout_kanban(cx);
                 // claude uscito in una chat di automazione al lavoro: esecuzione chiusa
                 this.automation_sessions_changed(cx);
                 // una chat con commit chiesto interrotta o uscita: niente chiusura
@@ -566,7 +566,7 @@ impl CanvasView {
         if self.status_node().is_some_and(|status| ids.contains(&status)) {
             self.stop_status_refresh();
         }
-        self.free_chats_if_container_removed(ids, cx);
+        self.free_chats_if_kanban_removed(ids, cx);
         self.drop_sessions(ids, cx);
         for id in ids {
             if let Some(content) = self.contents.remove(id) {
@@ -606,23 +606,6 @@ impl CanvasView {
     /// Cartella del progetto (primo worktree visibile), se c'e'.
     pub fn project_root_path(&self, cx: &App) -> Option<PathBuf> {
         self.project_cwd(cx)
-    }
-
-    /// Da dove viene una notifica con questa chiave di nodo: progetto e sorgente.
-    /// Per una chat di automazione la sorgente e' il nome dell'automazione, e una
-    /// notifica durante un'esecuzione conta per il suo esito.
-    pub fn notification_origin(&mut self, key: &str, cx: &mut Context<Self>) -> Option<(Option<PathBuf>, String)> {
-        let node = self.node_for_session_key(key)?;
-        let source = match self.automations.get_mut(&node) {
-            Some(rt) => {
-                if rt.phase == crate::automation::RunPhase::Running {
-                    rt.notified += 1;
-                }
-                rt.def.name.clone()
-            }
-            None => "chat".to_string(),
-        };
-        Some((self.project_root_path(cx), source))
     }
 
     /// Account di sistema (quello dello store, o costruito qui se lo store non c'e').
@@ -903,7 +886,7 @@ impl CanvasView {
                     f.origin = origin;
                 }
                 if let Some(k) = dock_new
-                    && self.container_node(k).is_some()
+                    && self.kanban_node().is_some()
                     && let Some(f) = self.model.frame_mut(id)
                 {
                     f.dock = Some(k);
@@ -921,7 +904,7 @@ impl CanvasView {
         let ticket = self.next_start_ticket;
         self.starting_terminals.insert(id, ticket);
         // una chat in un contenitore va subito al suo posto
-        self.relayout_containers(cx);
+        self.relayout_kanban(cx);
         if is_new {
             self.nodes_changed(cx);
             let free_beside_panel = place_at.is_some() && dock_new.is_none();
@@ -996,9 +979,11 @@ impl CanvasView {
                     cx.notify();
                     if is_new {
                         // solo una chat davvero agganciata alle Automazioni ha la definizione:
-                        // se la sezione e' sparita mentre il PTY partiva, la chat resta libera
+                        // se il kanban e' sparito mentre il PTY partiva, la chat resta libera
                         if let Some(def) = automation {
-                            if canvas.model.frame(id).is_some_and(|f| f.dock == Some(DockKind::Automations)) {
+                            if canvas.kanban_node().is_some()
+                                && canvas.model.frame(id).is_some_and(|f| f.dock == Some(DockKind::Automations))
+                            {
                                 if let Some(f) = canvas.model.frame_mut(id) {
                                     f.title = def.name.clone();
                                 }
@@ -1012,7 +997,7 @@ impl CanvasView {
                                     store.update(cx, |s, _| s.set_background(key, false));
                                 }
                                 canvas.warn(
-                                    format!("Automation “{}” not created: the Automations section no longer exists", def.name),
+                                    format!("Automation “{}” not created: the kanban no longer exists", def.name),
                                     cx,
                                 );
                             }
@@ -1170,7 +1155,7 @@ impl CanvasView {
 
     /// Come `remove_nodes` ma senza `on_close`: i processi sono gia' finiti.
     fn remove_nodes_after_exit(&mut self, ids: &[NodeId], cx: &mut Context<Self>) {
-        self.free_chats_if_container_removed(ids, cx);
+        self.free_chats_if_kanban_removed(ids, cx);
         self.drop_sessions(ids, cx);
         for id in ids {
             self.contents.remove(id);
@@ -1269,17 +1254,13 @@ impl CanvasView {
         cx.notify();
     }
 
+    /// Il kanban, se c'e' (uno per canvas): contiene le chat delle fasi e, nella prima
+    /// colonna, quelle delle Automazioni.
     pub fn kanban_node(&self) -> Option<NodeId> {
-        self.container_node(DockKind::Kanban)
+        self.model.frames().iter().find(|f| f.kind == NodeKind::Kanban).map(|f| f.id)
     }
 
-    /// Il contenitore di quel tipo, se c'e' (uno per tipo per canvas).
-    pub fn container_node(&self, kind: DockKind) -> Option<NodeId> {
-        let node_kind = kind.node_kind();
-        self.model.frames().iter().find(|f| f.kind == node_kind).map(|f| f.id)
-    }
-
-    /// Chat claude agganciate a quel contenitore, in ordine di `NodeId`.
+    /// Chat claude agganciate al kanban in quel modo, in ordine di `NodeId`.
     pub fn dock_members(&self, kind: DockKind) -> Vec<NodeId> {
         let mut ids: Vec<NodeId> = self
             .model
@@ -1292,9 +1273,9 @@ impl CanvasView {
         ids
     }
 
-    /// Dimensione delle chat di quel contenitore (default se non c'e').
-    pub fn chat_size(&self, kind: DockKind) -> Size<f32> {
-        self.containers.get(&kind).map(|c| c.chat_size).unwrap_or(kanban_layout::DEFAULT_CHAT_SIZE)
+    /// Dimensione delle chat agganciate al kanban (default se non c'e').
+    pub fn chat_size(&self) -> Size<f32> {
+        self.kanban_state.as_ref().map(|c| c.chat_size).unwrap_or(kanban_layout::DEFAULT_CHAT_SIZE)
     }
 
     /// Rem dell'interfaccia (lo stesso di `window.rem_size()`, che segue `ui_font_size`
@@ -1303,29 +1284,28 @@ impl CanvasView {
         f32::from(theme_settings::ThemeSettings::get_global(cx).ui_font_size(cx))
     }
 
-    /// Intestazione del kanban dal rem dell'interfaccia: la stessa per layout, resize,
-    /// zoom sulla colonna e disegno.
+    /// Intestazione del kanban e fasce delle Automazioni dal rem dell'interfaccia: le
+    /// stesse per layout, resize, zoom sulla colonna e disegno.
     pub fn kanban_metrics(&self, cx: &App) -> kanban_layout::Metrics {
         kanban_layout::Metrics::for_rem(self.ui_rem(cx))
     }
 
-    /// Rifa' il layout dei contenitori se le misure dal rem sono cambiate dall'ultima
-    /// volta (impostazioni o font aggiustato senza salvarlo).
+    /// Rifa' il layout del kanban se le misure dal rem sono cambiate dall'ultima volta
+    /// (impostazioni o font aggiustato senza salvarlo).
     pub(crate) fn sync_layout_metrics(&mut self, cx: &mut Context<Self>) {
-        let metrics = (self.kanban_metrics(cx), self.automations_metrics(cx));
+        let metrics = self.kanban_metrics(cx);
         if self.layout_metrics != Some(metrics) {
             self.layout_metrics = Some(metrics);
-            self.relayout_containers(cx);
+            self.relayout_kanban(cx);
         }
     }
 
-    pub fn set_chat_size(&mut self, kind: DockKind, size: Size<f32>) {
-        self.containers.entry(kind).or_default().chat_size = size;
+    pub fn set_chat_size(&mut self, size: Size<f32>) {
+        self.kanban_state.get_or_insert_default().chat_size = size;
     }
 
-    /// Il contenitore di cui `id` e' il nodo, se lo e'.
-    fn container_kind_of(&self, id: NodeId) -> Option<DockKind> {
-        DockKind::ALL.into_iter().find(|k| self.container_node(*k) == Some(id))
+    fn is_kanban(&self, id: NodeId) -> bool {
+        self.kanban_node() == Some(id)
     }
 
     /// Un solo kanban per canvas: lo crea se manca, poi gli da' il focus.
@@ -1339,12 +1319,12 @@ impl CanvasView {
             }
             None => {
                 // un kanban nuovo parte dalla dimensione di default delle chat
-                self.containers.insert(DockKind::Kanban, ContainerState::default());
+                self.kanban_state = Some(ContainerState::default());
                 let node = crate::kanban_node::KanbanNode::new(cx.entity().downgrade(), cx);
                 let id = self.add_node(NodeKind::Kanban, Box::new(node), size(KANBAN_SIZE.0, KANBAN_SIZE.1), "kanban", cx);
                 // Others e Analysis stanno prima di New: senza lo spostamento il primo colpo
                 // d'occhio mostrerebbe quelle e il + di New resterebbe fuori vista
-                let chat_size = self.chat_size(DockKind::Kanban);
+                let chat_size = self.chat_size();
                 if let Some(frame) = self.model.frame_mut(id) {
                     let origin = frame.origin;
                     frame.origin.x -= kanban_layout::column_origin(origin, superzed_sessions::Phase::New, chat_size).x - origin.x;
@@ -1379,8 +1359,8 @@ impl CanvasView {
             .collect()
     }
 
-    /// Dispone le chat agganciate nelle colonne della loro fase e ridimensiona il
-    /// kanban. Durante un drag di nodi non tocca niente (si riposiziona al rilascio),
+    /// Dispone le chat agganciate nelle colonne della loro fase, quelle delle Automazioni
+    /// nella prima colonna sotto le loro fasce, e ridimensiona il kanban. Durante un drag di nodi non tocca niente (si riposiziona al rilascio),
     /// tranne quando si trascina il kanban stesso: le sue chat lo seguono subito
     /// (Ruling 3). Una chat selezionata insieme al kanban si muove dello stesso delta,
     /// quindi resta comunque al suo posto nel layout.
@@ -1394,8 +1374,9 @@ impl CanvasView {
         let origin = self.model.frame(kanban).map(|f| f.origin).unwrap_or_default();
         let chats = self.docked_chats(cx);
         let follow = self.column_change_to_follow(&chats, cx);
-        let chat_size = self.chat_size(DockKind::Kanban);
-        let layout = kanban_layout::layout(origin, &chats, chat_size, self.kanban_metrics(cx));
+        let chat_size = self.chat_size();
+        let automations = self.dock_members(DockKind::Automations);
+        let layout = kanban_layout::layout(origin, &automations, &chats, chat_size, self.kanban_metrics(cx));
         let mut changed = false;
         if let Some(f) = self.model.frame_mut(kanban)
             && f.size != layout.size
@@ -1422,78 +1403,15 @@ impl CanvasView {
         }
     }
 
-    /// Dispone le chat delle Automazioni in una riga sotto le loro fasce e ridimensiona la
-    /// sezione (stesse regole del kanban durante un drag). Se il kanban e' cresciuto fin
-    /// dentro la sezione (o nel margine sotto di lui), la sezione scende sotto il kanban.
-    pub fn relayout_automations(&mut self, cx: &mut Context<Self>) {
-        let Some(section) = self.container_node(DockKind::Automations) else {
-            return;
-        };
-        if matches!(self.drag, Some(DragState::Move { .. })) && !self.model.is_selected(section) {
-            return;
-        }
-        let Some(mut origin) = self.model.frame(section).map(|f| f.origin) else {
-            return;
-        };
-        let chats = self.dock_members(DockKind::Automations);
-        let chat_size = self.chat_size(DockKind::Automations);
-        let metrics = self.automations_metrics(cx);
-        let mut layout = automations_layout::layout(origin, &chats, chat_size, metrics);
-        let kanban = self.kanban_node().and_then(|k| self.model.frame(k)).map(|f| (f.origin, f.size));
-        if let Some((ko, ks)) = kanban
-            && self.drag.is_none()
-            && automations_layout::overlaps_below(ko, ks, origin, layout.size)
-        {
-            origin = automations_layout::below(ko, ks);
-            layout = automations_layout::layout(origin, &chats, chat_size, metrics);
-        }
-        let mut changed = false;
-        if let Some(f) = self.model.frame_mut(section)
-            && (f.origin != origin || f.size != layout.size)
-        {
-            f.origin = origin;
-            f.size = layout.size;
-            changed = true;
-        }
-        for (id, pos) in layout.chats {
-            if let Some(f) = self.model.frame_mut(id)
-                && (f.origin != pos || f.size != chat_size)
-            {
-                f.origin = pos;
-                f.size = chat_size;
-                changed = true;
-            }
-        }
-        self.model.send_to_back(section);
-        if changed {
-            cx.notify();
-            self.schedule_save(cx);
-        }
-    }
-
-    /// Layout di tutti i contenitori: prima il kanban, poi le Automazioni (che dipendono
-    /// da dove finisce il kanban).
-    pub fn relayout_containers(&mut self, cx: &mut Context<Self>) {
-        self.relayout_kanban(cx);
-        self.relayout_automations(cx);
-    }
-
-    /// Aggiunge il nodo di un contenitore vuoto in `origin`, sotto tutti gli altri. Non
-    /// chiama `nodes_changed`: niente relayout ne' salvataggio qui.
-    fn insert_container(&mut self, kind: DockKind, origin: Point<f32>, cx: &mut Context<Self>) -> NodeId {
-        let d = kanban_layout::DEFAULT_CHAT_SIZE;
-        let (node_size, title) = match kind {
-            DockKind::Kanban => (kanban_layout::layout(origin, &[], d, self.kanban_metrics(cx)).size, "kanban"),
-            DockKind::Automations => (automations_layout::layout(origin, &[], d, self.automations_metrics(cx)).size, "automations"),
-        };
-        let id = self.model.add(kind.node_kind(), origin, node_size, title);
-        let canvas = cx.entity().downgrade();
-        let content: Box<dyn NodeContent> = match kind {
-            DockKind::Kanban => Box::new(crate::kanban_node::KanbanNode::new(canvas, cx)),
-            DockKind::Automations => Box::new(crate::automations_node::AutomationsNode::new(canvas, cx)),
-        };
-        self.contents.insert(id, content);
-        self.containers.insert(kind, ContainerState::default());
+    /// Aggiunge il nodo di un kanban vuoto in `origin`, sotto tutti gli altri. Non chiama
+    /// `nodes_changed`: niente relayout ne' salvataggio qui.
+    fn insert_kanban(&mut self, origin: Point<f32>, cx: &mut Context<Self>) -> NodeId {
+        let node_size =
+            kanban_layout::layout(origin, &[], &[], kanban_layout::DEFAULT_CHAT_SIZE, self.kanban_metrics(cx)).size;
+        let id = self.model.add(NodeKind::Kanban, origin, node_size, "kanban");
+        let node = crate::kanban_node::KanbanNode::new(cx.entity().downgrade(), cx);
+        self.contents.insert(id, Box::new(node));
+        self.kanban_state = Some(ContainerState::default());
         self.apply_font_zoom(id, cx);
         self.model.clear_selection();
         self.model.send_to_back(id);
@@ -1501,24 +1419,14 @@ impl CanvasView {
         id
     }
 
-    /// Il contenitore di quel tipo, creato se manca (senza focus e senza un salvataggio
-    /// suo): il kanban in alto a sinistra della vista, le Automazioni sotto il kanban (o
-    /// in alto a sinistra della vista se il kanban non c'e').
-    pub fn ensure_container(&mut self, kind: DockKind, cx: &mut Context<Self>) -> NodeId {
-        if let Some(id) = self.container_node(kind) {
+    /// Il kanban, creato se manca (senza focus e senza un salvataggio suo) in alto a
+    /// sinistra della vista.
+    pub fn ensure_kanban(&mut self, cx: &mut Context<Self>) -> NodeId {
+        if let Some(id) = self.kanban_node() {
             return id;
         }
-        let visible = self.viewport.to_canvas(point(0., 0.));
-        let origin = match kind {
-            DockKind::Kanban => visible,
-            DockKind::Automations => self
-                .kanban_node()
-                .and_then(|k| self.model.frame(k))
-                .map(|f| automations_layout::below(f.origin, f.size))
-                .unwrap_or(visible),
-        };
-        let id = self.insert_container(kind, origin, cx);
-        self.relayout_containers(cx);
+        let id = self.insert_kanban(self.viewport.to_canvas(point(0., 0.)), cx);
+        self.relayout_kanban(cx);
         id
     }
 
@@ -1554,7 +1462,7 @@ impl CanvasView {
         self.new_claude_in_kanban_with_prompt(None, window, cx);
     }
 
-    /// Chat nuova nel kanban in Nuove, con un prompt iniziale (Risolvi di una notifica).
+    /// Chat nuova nel kanban in Nuove, con un prompt iniziale.
     /// Restituisce la chiave di sessione della chat: il suo nodo, quando c'e', lo trova
     /// `node_for_session_key`.
     pub fn new_claude_in_kanban_with_prompt(&mut self, prompt: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> String {
@@ -1653,7 +1561,17 @@ impl CanvasView {
         };
         let count = self.docked_chats(cx).iter().filter(|(_, p)| *p == phase).count();
         let (o, s) =
-            kanban_layout::column_rect(origin, phase, self.chat_size(DockKind::Kanban), count, self.kanban_metrics(cx));
+            kanban_layout::column_rect(origin, phase, self.chat_size(), count, self.kanban_metrics(cx));
+        self.zoom_to_rect(o, s, cx);
+    }
+
+    /// Doppio click sull'intestazione della colonna delle Automazioni: la colonna in vista.
+    pub fn zoom_to_automations_column(&mut self, cx: &mut Context<Self>) {
+        let Some(origin) = self.kanban_node().and_then(|k| self.model.frame(k)).map(|f| f.origin) else {
+            return;
+        };
+        let count = self.dock_members(DockKind::Automations).len();
+        let (o, s) = kanban_layout::automations_rect(origin, self.chat_size(), count, self.kanban_metrics(cx));
         self.zoom_to_rect(o, s, cx);
     }
 
@@ -1693,56 +1611,44 @@ impl CanvasView {
         }
     }
 
-    /// Un contenitore sta per essere chiuso: le sue chat tornano libere dove sono, con la
-    /// loro dimensione (affiancate come nel layout, senza sovrapporsi).
-    fn free_chats_if_container_removed(&mut self, ids: &[NodeId], cx: &mut Context<Self>) {
-        for kind in DockKind::ALL {
-            if !self.container_node(kind).is_some_and(|c| ids.contains(&c)) {
-                continue;
+    /// Il kanban sta per essere chiuso: le sue chat tornano libere dove sono, con la loro
+    /// dimensione (affiancate come nel layout, senza sovrapporsi).
+    fn free_chats_if_kanban_removed(&mut self, ids: &[NodeId], cx: &mut Context<Self>) {
+        if !self.kanban_node().is_some_and(|kanban| ids.contains(&kanban)) {
+            return;
+        }
+        // il prossimo kanban parte dal default
+        self.kanban_state = None;
+        let docked: Vec<NodeId> = self.model.frames().iter().filter(|f| f.dock.is_some()).map(|f| f.id).collect();
+        // chat tornate libere: la pipeline Fatto → GitHub si ferma
+        self.done_pipeline.forget(&docked);
+        let mut dropped = 0;
+        for id in docked {
+            if let Some(f) = self.model.frame_mut(id) {
+                f.dock = None;
             }
-            // il prossimo contenitore di quel tipo parte dal default
-            self.containers.remove(&kind);
-            let docked: Vec<NodeId> =
-                self.model.frames().iter().filter(|f| f.dock == Some(kind)).map(|f| f.id).collect();
-            // chat tornate libere: la pipeline Fatto → GitHub si ferma
-            self.done_pipeline.forget(&docked);
-            let mut dropped = 0;
-            for id in docked {
-                if let Some(f) = self.model.frame_mut(id) {
-                    f.dock = None;
-                }
-                // senza la sezione le chat delle Automazioni perdono la definizione
-                if kind == DockKind::Automations && self.automations.remove(&id).is_some() {
-                    self.set_automation_background(id, false, cx);
-                    dropped += 1;
-                }
+            // senza il kanban le chat delle Automazioni perdono la definizione
+            if self.automations.remove(&id).is_some() {
+                self.set_automation_background(id, false, cx);
+                dropped += 1;
             }
-            if dropped > 0 {
-                self.warn(format!("Automations removed: {dropped}"), cx);
-            }
+        }
+        if dropped > 0 {
+            self.warn(format!("Automations removed: {dropped}"), cx);
         }
     }
 
-    /// Resize di un contenitore dalla maniglia: la dimensione chiesta diventa quella delle
-    /// chat (al minimo); il layout ricalcola poi il contenitore esatto e ridispone le chat.
-    fn resize_container(&mut self, kind: DockKind, requested: Size<f32>, rows: usize, cx: &mut Context<Self>) {
-        match kind {
-            DockKind::Kanban => {
-                let metrics = self.kanban_metrics(cx);
-                self.set_chat_size(kind, kanban_layout::chat_size_for(requested, rows, metrics));
-                self.nodes_changed(cx);
-            }
-            DockKind::Automations => {
-                let metrics = self.automations_metrics(cx);
-                self.set_chat_size(kind, automations_layout::chat_size_for(requested, rows, metrics));
-                self.nodes_changed(cx);
-            }
-        }
+    /// Resize del kanban dalla maniglia: la dimensione chiesta diventa quella delle chat
+    /// (al minimo); il layout ricalcola poi il kanban esatto e ridispone le chat.
+    fn resize_kanban(&mut self, requested: Size<f32>, rows: usize, automations: usize, cx: &mut Context<Self>) {
+        let metrics = self.kanban_metrics(cx);
+        self.set_chat_size(kanban_layout::chat_size_for(requested, rows, automations, metrics));
+        self.nodes_changed(cx);
     }
 
-    /// Primo piano, ma un contenitore resta sempre sotto le sue chat.
+    /// Primo piano, ma il kanban resta sempre sotto le sue chat.
     fn bring_to_front(&mut self, id: NodeId) {
-        if self.container_kind_of(id).is_some() {
+        if self.is_kanban(id) {
             self.model.send_to_back(id);
         } else {
             self.model.bring_to_front(id);
@@ -1758,9 +1664,9 @@ impl CanvasView {
     }
 
     pub(crate) fn node_save_data(&self, id: NodeId, cx: &App) -> serde_json::Value {
-        // la dimensione delle chat e' del contenitore: sta nel suo `data`
-        if let Some(kind) = self.container_kind_of(id) {
-            let state = self.containers.get(&kind).cloned().unwrap_or_default();
+        // la dimensione delle chat e' del kanban: sta nel suo `data`
+        if self.is_kanban(id) {
+            let state = self.kanban_state.clone().unwrap_or_default();
             return kanban_layout::chat_size_to_data(&state.data, state.chat_size);
         }
         // una chat delle Automazioni porta con se' la sua definizione
@@ -1867,8 +1773,8 @@ impl CanvasView {
     pub(crate) fn nodes_changed(&mut self, cx: &mut Context<Self>) {
         cx.notify();
         self.schedule_save(cx);
-        // non ricorsivo: `relayout_containers` non chiama `nodes_changed`
-        self.relayout_containers(cx);
+        // non ricorsivo: `relayout_kanban` non chiama `nodes_changed`
+        self.relayout_kanban(cx);
     }
 
     pub(crate) fn viewport_changed(&mut self, cx: &mut Context<Self>) {
@@ -1962,12 +1868,12 @@ impl CanvasView {
                 self.model.move_selected(point(delta.x / zoom, delta.y / zoom));
                 self.nodes_changed(cx);
             }
-            DragState::ResizeContainer { kind, start_mouse, start_size, rows } => {
+            DragState::ResizeContainer { start_mouse, start_size, rows, automations } => {
                 let d = to_f32(e.position - *start_mouse);
-                let (kind, start_size, rows) = (*kind, *start_size, *rows);
+                let (start_size, rows, automations) = (*start_size, *rows, *automations);
                 let requested = size(start_size.width + d.x / zoom, start_size.height + d.y / zoom);
-                if self.container_node(kind).is_some() {
-                    self.resize_container(kind, requested, rows, cx);
+                if self.kanban_node().is_some() {
+                    self.resize_kanban(requested, rows, automations, cx);
                 }
             }
             DragState::ResizeNode { id, start_mouse, start_size, min } => {
@@ -2007,41 +1913,21 @@ impl CanvasView {
             drag,
             DragState::Move { moved: true, .. } | DragState::ResizeContainer { .. } | DragState::ResizeNode { .. }
         );
-        // una chat delle Automazioni portata fuori dalla sezione si libera e perde la
-        // definizione; dentro la sezione il layout la rimette al suo posto. Prima del
-        // kanban: liberata, se cade su una colonna vi si aggancia come ogni chat libera.
-        if matches!(drag, DragState::Move { moved: true, .. })
-            && let Some((a_origin, a_size)) = self
-                .container_node(DockKind::Automations)
-                .and_then(|a| self.model.frame(a))
-                .map(|f| (f.origin, f.size))
-        {
-            let section = Bounds::new(a_origin, a_size);
-            let released: Vec<NodeId> = self
-                .model
-                .frames()
-                .iter()
-                .filter(|f| {
-                    f.kind == NodeKind::Claude
-                        && self.model.is_selected(f.id)
-                        && f.dock == Some(DockKind::Automations)
-                        && !section.contains(&point(f.origin.x + f.size.width / 2., f.origin.y + 10.))
-                })
-                .map(|f| f.id)
-                .collect();
-            for id in released {
-                self.remove_automation(id, cx);
-                if let Some(f) = self.model.frame_mut(id) {
-                    f.dock = None;
-                    f.size = size(TERMINAL_SIZE.0, TERMINAL_SIZE.1);
-                }
-            }
-        }
         if matches!(drag, DragState::Move { moved: true, .. }) {
             // prima si decide per tutte, poi si applica: `dock`/`undock` rifanno il
             // layout e sposterebbero le altre chat selezionate non ancora valutate
             let drops = self.kanban_drops();
             for (id, column, docked) in drops {
+                // una chat delle Automazioni portata fuori dalla sua colonna si libera e
+                // perde la definizione; su una colonna di fase vi si aggancia come ogni
+                // chat libera
+                if self.model.frame(id).is_some_and(|f| f.dock == Some(DockKind::Automations)) {
+                    self.remove_automation(id, cx);
+                    if let Some(f) = self.model.frame_mut(id) {
+                        f.dock = None;
+                        f.size = size(TERMINAL_SIZE.0, TERMINAL_SIZE.1);
+                    }
+                }
                 match column {
                     Some(phase) => self.dock(id, phase, cx),
                     None if docked => self.undock(id, cx),
@@ -2054,41 +1940,32 @@ impl CanvasView {
         if moved_nodes {
             self.nodes_changed(cx);
         } else {
-            self.relayout_containers(cx);
+            self.relayout_kanban(cx);
         }
     }
 
-    /// Dove andrebbe al rilascio ogni chat claude selezionata: `(chat, colonna del kanban
-    /// sotto il centro del suo titolo, era agganciata)`. Serve al rilascio e, durante il
-    /// drag, all'evidenziazione della colonna: le due coincidono.
+    /// Dove andrebbe al rilascio ogni chat claude selezionata che cambia posto: `(chat,
+    /// colonna di fase sotto il centro del suo titolo, era agganciata a una fase)`. Sulla
+    /// colonna delle Automazioni niente cambia (una chat agganciata torna al suo posto col
+    /// layout, una libera resta libera) e la chat non compare. Serve al rilascio e, durante
+    /// il drag, all'evidenziazione della colonna: le due coincidono.
     fn kanban_drops(&self) -> Vec<(NodeId, Option<superzed_sessions::Phase>, bool)> {
         let Some((k_origin, k_size)) = self.kanban_node().and_then(|k| self.model.frame(k)).map(|f| (f.origin, f.size))
         else {
             return Vec::new();
         };
-        let chat_size = self.chat_size(DockKind::Kanban);
-        let section = self
-            .container_node(DockKind::Automations)
-            .and_then(|a| self.model.frame(a))
-            .map(|f| Bounds::new(f.origin, f.size));
+        let chat_size = self.chat_size();
         self.model
             .frames()
             .iter()
             .filter(|f| f.kind == NodeKind::Claude && self.model.is_selected(f.id))
             .filter_map(|f| {
-                let mut width = f.size.width;
-                if f.dock == Some(DockKind::Automations) {
-                    // una chat rimasta nelle Automazioni torna al suo posto col layout;
-                    // portata fuori si libera (dimensione di un terminale) e poi conta
-                    // come le altre. Una chat libera sopra le Automazioni resta libera.
-                    let title = point(f.origin.x + f.size.width / 2., f.origin.y + 10.);
-                    if !section.is_some_and(|s| !s.contains(&title)) {
-                        return None;
-                    }
-                    width = TERMINAL_SIZE.0;
+                let title = point(f.origin.x + f.size.width / 2., f.origin.y + 10.);
+                match kanban_layout::column_at(k_origin, k_size, chat_size, title) {
+                    Some(kanban_layout::Column::Automations) => None,
+                    Some(kanban_layout::Column::Phase(phase)) => Some((f.id, Some(phase), f.in_kanban())),
+                    None => Some((f.id, None, f.in_kanban())),
                 }
-                let title = point(f.origin.x + width / 2., f.origin.y + 10.);
-                Some((f.id, kanban_layout::column_at(k_origin, k_size, chat_size, title), f.in_kanban()))
             })
             .collect()
     }
@@ -2136,7 +2013,7 @@ impl CanvasView {
         else {
             return;
         };
-        let Some(kind) = self.container_kind_of(id) else {
+        if !self.is_kanban(id) {
             if resizable {
                 let min = min_free_size(node_kind);
                 self.drag = Some(DragState::ResizeNode { id, start_mouse: e.position, start_size, min });
@@ -2144,13 +2021,10 @@ impl CanvasView {
                 cx.notify();
             }
             return;
-        };
-        let rows = match kind {
-            DockKind::Kanban => kanban_layout::rows(&self.docked_chats(cx)),
-            // una riga sola: la larghezza si divide fra le sue chat
-            DockKind::Automations => self.dock_members(DockKind::Automations).len(),
-        };
-        self.drag = Some(DragState::ResizeContainer { kind, start_mouse: e.position, start_size, rows });
+        }
+        let rows = kanban_layout::rows(&self.docked_chats(cx));
+        let automations = self.dock_members(DockKind::Automations).len();
+        self.drag = Some(DragState::ResizeContainer { start_mouse: e.position, start_size, rows, automations });
         self.bring_to_front(id);
         cx.notify();
     }
@@ -2162,7 +2036,7 @@ impl CanvasView {
         // spesso tutta la viewport)
         if self.space_held
             && e.button == MouseButton::Left
-            && self.model.frame(id).is_some_and(|f| matches!(f.kind, NodeKind::Kanban | NodeKind::Automations))
+            && self.model.frame(id).is_some_and(|f| f.kind == NodeKind::Kanban)
         {
             // come nel pan sullo sfondo (Task 15): un pan a mano cancella un pan di
             // navigazione ancora in corso, altrimenti i due si sommerebbero
@@ -2915,7 +2789,7 @@ impl CanvasView {
                 // il kanban non ha contenuto scorrevole e copre la viewport: il suo
                 // scroll arriva al pan del canvas. Gli altri nodi tengono lo scroll che
                 // `scroll_route` lascia loro (nodo con il focus, fuori da un pan agganciato)
-                .when(!matches!(frame.kind, NodeKind::Kanban | NodeKind::Automations), |d| {
+                .when(frame.kind != NodeKind::Kanban, |d| {
                     d.on_scroll_wheel(|e, _, cx| node_scroll_guard(e, cx))
                 })
                 // chat agganciata: cmd-shift-destra/sinistra la spostano di colonna anche
@@ -3058,11 +2932,11 @@ impl CanvasView {
         )
     }
 
-    /// Maniglia di resize di un contenitore: a cavallo del suo angolo in basso a destra e
+    /// Maniglia di resize del kanban: a cavallo del suo angolo in basso a destra e
     /// disegnata dopo tutti i nodi, cosi' resta raggiungibile a ogni zoom anche quando le
-    /// chat agganciate coprono il margine del contenitore; con un segno d'angolo visibile.
-    fn container_grip(&self, kind: DockKind, cx: &Context<Self>) -> Option<AnyElement> {
-        let node = self.container_node(kind)?;
+    /// chat agganciate coprono il margine del kanban; con un segno d'angolo visibile.
+    fn kanban_grip(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let node = self.kanban_node()?;
         let frame = self.model.frame(node)?;
         self.contents.get(&node)?;
         Some(self.resize_grip(frame, cx))
@@ -3248,15 +3122,16 @@ impl CanvasView {
                 self.warn(message, cx);
             }
         }
-        // senza il suo contenitore nessuna chat e' agganciata: un `dock` rimasto nel file
-        // verrebbe risalvato e un contenitore aperto dopo la aggancerebbe
-        let stale: Vec<NodeId> = self
-            .model
-            .frames()
-            .iter()
-            .filter(|f| f.dock.is_some_and(|k| self.container_node(k).is_none()))
-            .map(|f| f.id)
-            .collect();
+        // le Automazioni stanno nel kanban: un file che le aveva senza kanban (era chiuso,
+        // la sezione era un nodo a parte) lo riceve, cosi' non perdono la definizione
+        if !self.automations.is_empty() {
+            self.ensure_kanban(cx);
+        }
+        // senza il kanban nessuna chat e' agganciata: un `dock` rimasto nel file verrebbe
+        // risalvato e un kanban aperto dopo la aggancerebbe
+        let has_kanban = self.kanban_node().is_some();
+        let stale: Vec<NodeId> =
+            self.model.frames().iter().filter(|f| f.dock.is_some() && !has_kanban).map(|f| f.id).collect();
         for id in stale {
             if let Some(f) = self.model.frame_mut(id) {
                 f.dock = None;
@@ -3265,11 +3140,10 @@ impl CanvasView {
                 self.set_automation_background(id, false, cx);
             }
         }
-        // i contenitori di default (anche quelli chiusi tornano), prima di `loaded`: da
-        // soli non scrivono project.json
+        // il kanban di default (anche chiuso torna), prima di `loaded`: da solo non
+        // scrive project.json
         if cx.try_global::<DefaultContainers>().map_or(true, |d| d.0) {
-            self.ensure_container(DockKind::Kanban, cx);
-            self.ensure_container(DockKind::Automations, cx);
+            self.ensure_kanban(cx);
         }
         for (id, used) in std::mem::take(&mut self.pending_source_changes) {
             toggle_source(&mut self.project_sources, &id, used);
@@ -3289,7 +3163,7 @@ impl CanvasView {
         if had_changes || std::mem::take(&mut self.save_after_load) {
             self.schedule_save(cx);
         }
-        self.relayout_containers(cx);
+        self.relayout_kanban(cx);
         cx.notify();
     }
 
@@ -3438,16 +3312,11 @@ impl CanvasView {
                 self.insert_restored_node(frame, Box::new(node), cx);
                 self.start_status_refresh(cx);
             }
-            NodeKind::Kanban | NodeKind::Automations => {
-                let kind = if frame.kind == NodeKind::Kanban { DockKind::Kanban } else { DockKind::Automations };
-                let state = ContainerState { chat_size: kanban_layout::chat_size_from_data(data), data: data.clone() };
-                self.containers.insert(kind, state);
-                let canvas = cx.entity().downgrade();
-                let node: Box<dyn NodeContent> = match kind {
-                    DockKind::Kanban => Box::new(crate::kanban_node::KanbanNode::new(canvas, cx)),
-                    DockKind::Automations => Box::new(crate::automations_node::AutomationsNode::new(canvas, cx)),
-                };
-                self.insert_restored_node(frame, node, cx);
+            NodeKind::Kanban => {
+                self.kanban_state =
+                    Some(ContainerState { chat_size: kanban_layout::chat_size_from_data(data), data: data.clone() });
+                let node = crate::kanban_node::KanbanNode::new(cx.entity().downgrade(), cx);
+                self.insert_restored_node(frame, Box::new(node), cx);
             }
         }
     }
@@ -3605,7 +3474,7 @@ impl Render for CanvasView {
         // un rem cambiato senza passare dalle impostazioni (cmd-+): layout, rilascio e
         // hit-test seguono le misure del disegno prima di disegnare i nodi
         self.sync_layout_metrics(cx);
-        let grips = DockKind::ALL.into_iter().filter_map(|kind| self.container_grip(kind, cx)).collect::<Vec<_>>();
+        let grips = self.kanban_grip(cx);
         let nodes = self
             .model
             .frames()
@@ -3776,7 +3645,6 @@ impl Render for CanvasView {
 fn legacy_title(kind: NodeKind, title: &str) -> &str {
     match (kind, title) {
         (NodeKind::Note, "nota") => "note",
-        (NodeKind::Automations, "automazioni") => "automations",
         _ => title,
     }
 }
@@ -4983,7 +4851,6 @@ mod tests {
         cx.run_until_parked();
     }
 
-    use crate::automations_layout;
     use crate::kanban_layout;
     use crate::model::DockKind;
     use crate::persistence::{PROJECT_FILE_VERSION, parse_project_file};
@@ -5019,7 +4886,7 @@ mod tests {
             let frame = c.model.frame(first).unwrap();
             assert_eq!(frame.kind, NodeKind::Status);
             assert_eq!(frame.dock, None, "non agganciato");
-            assert_eq!(c.container_kind_of(first), None, "non e' un contenitore");
+            assert!(!c.is_kanban(first), "non e' il kanban");
         });
         assert_eq!(reads(), 1, "una lettura al primo open, nessuna al secondo");
 
@@ -5062,63 +4929,73 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(canvas.read_with(cx, |c, _| c.kanban_node()), Some(NodeId(3)));
-        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size(DockKind::Kanban)), kanban_layout::DEFAULT_CHAT_SIZE, "senza chat_size: default");
+        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size()), kanban_layout::DEFAULT_CHAT_SIZE, "senza chat_size: default");
         let again = canvas.update_in(cx, |c, window, cx| c.open_kanban(window, cx));
         assert_eq!(again, NodeId(3), "OpenKanban riusa quello ripristinato");
     }
 
-    // Task 7: la sezione Automazioni si salva e si ripristina con la sua dimensione delle
-    // chat; il kanban resta indipendente.
+    // La sezione Automazioni di una versione precedente diventa la prima colonna del kanban:
+    // il suo nodo sparisce, le sue chat restano agganciate sotto la loro fascia e le
+    // colonne delle fasi restano dov'erano.
     #[gpui::test]
-    async fn automations_container_is_restored_with_its_own_chat_size(cx: &mut TestAppContext) {
-        let (_workspace, canvas, fs, cx) = workspace_with_repo(cx, json!({})).await;
+    async fn an_old_automations_section_loads_as_the_first_kanban_column(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config = tempfile::tempdir().unwrap();
+        let (_workspace, canvas, _fs, cx) = workspace_with_repo(cx, json!({})).await;
+        cx.update(|_, cx| superzed_sessions::init_test(cx, config.path().to_path_buf(), None));
         let file: ProjectFile = serde_json::from_value(json!({
             "version": PROJECT_FILE_VERSION,
             "nodes": [
-                {"id": 1, "kind": "kanban", "origin": [0.0, 0.0], "size": [100.0, 100.0], "title": "kanban",
+                {"id": 1, "kind": "kanban", "origin": [2000.0, 0.0], "size": [100.0, 100.0], "title": "kanban",
                  "data": {"chat_size": [900.0, 600.0]}},
-                {"id": 2, "kind": "automations", "origin": [0.0, 900.0], "size": [100.0, 100.0], "title": "automazioni",
-                 "data": {"chat_size": [700.0, 500.0], "other": 1}}
+                {"id": 2, "kind": "automations", "origin": [2000.0, 900.0], "size": [100.0, 100.0], "title": "automations",
+                 "data": {"chat_size": [700.0, 500.0]}},
+                {"id": 3, "kind": "claude", "origin": [9.0, 9.0], "size": [640.0, 400.0], "title": "Log", "dock": "automations",
+                 "data": {"phase": "new", "automation": {"name": "Log", "schedule": "4h", "prompt": "p"}}}
             ]
         }))
         .unwrap();
         canvas.update_in(cx, |c, window, cx| {
+            c.test_claude_pty = Some(zsh_spec());
             c.persist.as_mut().unwrap().loaded = false;
             c.finish_load(LoadOutcome::Loaded(file), window, cx);
         });
         cx.run_until_parked();
+        let want = size(900., 600.);
         canvas.read_with(cx, |c, _| {
-            assert_eq!(c.container_node(DockKind::Automations), Some(NodeId(2)));
-            assert_eq!(c.chat_size(DockKind::Kanban), size(900., 600.));
-            assert_eq!(c.chat_size(DockKind::Automations), size(700., 500.));
+            assert_eq!(c.kanban_node(), Some(NodeId(1)));
+            assert!(c.model.frame(NodeId(2)).is_none(), "il nodo della sezione non c'e' piu'");
+            assert_eq!(c.chat_size(), want);
+            assert_eq!(c.dock_members(DockKind::Automations), vec![NodeId(3)]);
+            assert!(c.automation(NodeId(3)).is_some());
         });
-        canvas.update(cx, |c, cx| c.cycle_color(&[NodeId(2)], cx));
-        cx.executor().advance_clock(SAVE_DEBOUNCE * 2);
-        cx.run_until_parked();
-        let saved = parse_project_file(&fs.load(Path::new("/repo/.superzed/project.json")).await.unwrap()).unwrap();
-        let a = saved.nodes.iter().find(|n| n.id == 2).unwrap();
-        assert_eq!(a.kind, NodeKind::Automations);
-        assert_eq!(a.data, json!({"chat_size": [700.0, 500.0], "other": 1}));
+        let kf = frame_of(&canvas, NodeId(1), cx);
+        assert_eq!(kf.origin, point(2000. - kanban_layout::column_width(want), 0.), "le fasi restano dov'erano");
+        let m = canvas.read_with(cx, |c, cx| c.kanban_metrics(cx));
+        let l = kanban_layout::layout(kf.origin, &[NodeId(3)], &[], want, m);
+        assert_eq!(kf.size, l.size);
+        let chat = frame_of(&canvas, NodeId(3), cx);
+        assert_eq!((chat.origin, chat.size), (l.positions[0].1, want), "sotto la sua fascia, nella prima colonna");
+        close_all(&canvas, cx);
     }
 
-    // Spec §3: aprendo un progetto ci sono il kanban e, sotto, le Automazioni; da soli
-    // non scrivono project.json.
+    // Spec §3: aprendo un progetto c'e' il kanban (con la colonna delle Automazioni); da
+    // solo non scrive project.json.
     #[gpui::test]
-    async fn default_containers_appear_without_writing_project_json(cx: &mut TestAppContext) {
+    async fn the_default_kanban_appears_without_writing_project_json(cx: &mut TestAppContext) {
         let (_ws, canvas, fs, cx) = crate::test_support::workspace_with_repo_opts(cx, json!({}), true).await;
-        let (k, a) = canvas.read_with(cx, |c, _| (c.container_node(DockKind::Kanban), c.container_node(DockKind::Automations)));
-        let (k, a) = (k.expect("kanban di default"), a.expect("automazioni di default"));
-        let (kf, af) = (frame_of(&canvas, k, cx), frame_of(&canvas, a, cx));
-        assert_eq!(af.origin, automations_layout::below(kf.origin, kf.size));
-        let m = canvas.read_with(cx, |c, cx| c.automations_metrics(cx));
-        assert_eq!(af.size, automations_layout::layout(af.origin, &[], kanban_layout::DEFAULT_CHAT_SIZE, m).size);
+        let k = canvas.read_with(cx, |c, _| c.kanban_node()).expect("kanban di default");
+        let kf = frame_of(&canvas, k, cx);
+        let m = canvas.read_with(cx, |c, cx| c.kanban_metrics(cx));
+        assert_eq!(kf.size, kanban_layout::layout(kf.origin, &[], &[], kanban_layout::DEFAULT_CHAT_SIZE, m).size);
+        assert_eq!(kf.size.width, kanban_layout::COLUMNS as f32 * kanban_layout::column_width(kanban_layout::DEFAULT_CHAT_SIZE));
         cx.executor().advance_clock(SAVE_DEBOUNCE * 2);
         cx.run_until_parked();
         assert!(!fs.is_file(Path::new("/repo/.superzed/project.json")).await, "solo i default: nessun file");
     }
 
     #[gpui::test]
-    async fn closed_containers_come_back_on_the_next_load_and_existing_ones_are_kept(cx: &mut TestAppContext) {
+    async fn an_existing_kanban_is_kept_on_load(cx: &mut TestAppContext) {
         let file = project_json(json!([
             {"id": 5, "kind": "kanban", "origin": [40.0, 40.0], "size": [100.0, 100.0], "title": "kanban"},
             {"id": 6, "kind": "note", "origin": [0.0, -500.0], "size": [300.0, 200.0], "title": "nota", "data": {"text": "x"}}
@@ -5126,95 +5003,72 @@ mod tests {
         let (_ws, canvas, _fs, cx) =
             crate::test_support::workspace_with_repo_opts(cx, json!({ ".superzed": { "project.json": file } }), true).await;
         canvas.read_with(cx, |c, _| {
-            assert_eq!(c.container_node(DockKind::Kanban), Some(NodeId(5)), "il kanban del file resta");
+            assert_eq!(c.kanban_node(), Some(NodeId(5)), "il kanban del file resta");
             assert_eq!(c.model().frames().iter().filter(|f| f.kind == NodeKind::Kanban).count(), 1);
-            assert!(c.container_node(DockKind::Automations).is_some(), "le Automazioni chiuse tornano");
         });
     }
 
     #[gpui::test]
-    async fn automations_move_down_when_the_kanban_grows_into_them(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let (_ws, canvas, _fs, cx) = crate::test_support::workspace_with_repo_opts(cx, json!({}), true).await;
-        for _ in 0..3 {
-            canvas.update_in(cx, |c, window, cx| {
-                c.test_claude_pty = Some(zsh_spec());
-                c.new_claude_in_kanban(window, cx);
-            });
-            cx.run_until_parked();
-        }
-        let (k, a) = canvas.read_with(cx, |c, _| (c.kanban_node().unwrap(), c.container_node(DockKind::Automations).unwrap()));
-        let (kf, af) = (frame_of(&canvas, k, cx), frame_of(&canvas, a, cx));
-        assert!(kf.size.height > 3. * kanban_layout::DEFAULT_CHAT_SIZE.height, "tre righe");
-        assert_eq!(af.origin, automations_layout::below(kf.origin, kf.size), "scese sotto il kanban");
-        close_all(&canvas, cx);
-    }
-
-    #[gpui::test]
-    async fn automations_lay_out_their_chats_and_resize_from_the_grip(cx: &mut TestAppContext) {
-        let (canvas, _kanban, chats, cx) = kanban_with_claude_chats(2, cx).await;
-        let a = canvas.update(cx, |c, cx| c.ensure_container(DockKind::Automations, cx));
+    async fn automations_stack_in_the_first_column_and_resize_with_the_kanban(cx: &mut TestAppContext) {
+        let (canvas, kanban, chats, cx) = kanban_with_claude_chats(3, cx).await;
         canvas.update(cx, |c, cx| {
-            for id in &chats {
+            for id in &chats[..2] {
                 c.model.frame_mut(*id).unwrap().dock = Some(DockKind::Automations);
             }
-            c.relayout_containers(cx);
+            c.dock(chats[2], superzed_sessions::Phase::New, cx);
+            c.relayout_kanban(cx);
         });
-        let af = frame_of(&canvas, a, cx);
-        let m = canvas.read_with(cx, |c, cx| c.automations_metrics(cx));
-        let l = automations_layout::layout(af.origin, &chats, kanban_layout::DEFAULT_CHAT_SIZE, m);
-        assert_eq!(af.size, l.size);
-        assert_eq!(frame_of(&canvas, chats[1], cx).origin, l.chats[1].1);
-        assert_eq!(frame_of(&canvas, chats[1], cx).size, kanban_layout::DEFAULT_CHAT_SIZE);
-        // maniglia della sezione: chat piu' piccole, stessa riga
-        canvas.update(cx, |c, cx| c.resize_container(DockKind::Automations, size(1000., 700.), 2, cx));
-        let small = automations_layout::chat_size_for(size(1000., 700.), 2, m);
+        let kf = frame_of(&canvas, kanban, cx);
+        let m = canvas.read_with(cx, |c, cx| c.kanban_metrics(cx));
+        let d = kanban_layout::DEFAULT_CHAT_SIZE;
+        let l = kanban_layout::layout(kf.origin, &chats[..2], &[(chats[2], superzed_sessions::Phase::New)], d, m);
+        assert_eq!(kf.size, l.size);
+        let origin = |id: NodeId| l.positions.iter().find(|(n, _)| *n == id).unwrap().1;
+        assert_eq!(frame_of(&canvas, chats[0], cx).origin, origin(chats[0]));
+        assert_eq!(frame_of(&canvas, chats[1], cx).origin, origin(chats[1]));
+        assert_eq!(frame_of(&canvas, chats[1], cx).origin.x, frame_of(&canvas, chats[0], cx).origin.x, "stessa colonna");
+        assert!(frame_of(&canvas, chats[0], cx).origin.x < frame_of(&canvas, chats[2], cx).origin.x, "a sinistra delle fasi");
+        assert_eq!(frame_of(&canvas, chats[1], cx).size, d);
+        // maniglia del kanban: chat piu' piccole, anche nelle Automazioni
+        canvas.update(cx, |c, cx| c.resize_kanban(size(5400., 1200.), 1, 2, cx));
+        let small = kanban_layout::chat_size_for(size(5400., 1200.), 1, 2, m);
+        assert!(small.height < d.height, "{small:?}");
         assert_eq!(frame_of(&canvas, chats[0], cx).size, small);
-        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size(DockKind::Automations)), small);
+        assert_eq!(frame_of(&canvas, chats[2], cx).size, small);
+        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size()), small);
         close_all(&canvas, cx);
     }
 
     #[gpui::test]
-    async fn a_free_chat_dropped_on_the_automations_stays_free(cx: &mut TestAppContext) {
-        let (canvas, _kanban, chats, cx) = kanban_with_claude_chats(1, cx).await;
-        let a = canvas.update(cx, |c, cx| c.ensure_container(DockKind::Automations, cx));
-        let af = frame_of(&canvas, a, cx);
-        release_drag_at(&canvas, chats[0], point(af.origin.x + 100., af.origin.y + 200.), cx);
+    async fn a_free_chat_dropped_on_the_automations_column_stays_free(cx: &mut TestAppContext) {
+        let (canvas, kanban, chats, cx) = kanban_with_claude_chats(1, cx).await;
+        let kf = frame_of(&canvas, kanban, cx);
+        release_drag_at(&canvas, chats[0], point(kf.origin.x + 100., kf.origin.y + 200.), cx);
         assert_eq!(frame_of(&canvas, chats[0], cx).dock, None);
         close_all(&canvas, cx);
     }
 
-    // Revisione del Task 7: chiudere le Automazioni libera solo le loro chat; il kanban,
-    // le sue chat e la sua dimensione delle chat restano.
+    // Una chat di una fase rilasciata sulla colonna delle Automazioni torna al suo posto.
     #[gpui::test]
-    async fn closing_the_automations_frees_only_their_chats(cx: &mut TestAppContext) {
-        let (canvas, _kanban, chats, cx) = kanban_with_claude_chats(2, cx).await;
-        let a = canvas.update(cx, |c, cx| c.ensure_container(DockKind::Automations, cx));
-        canvas.update(cx, |c, cx| {
-            c.set_chat_size(DockKind::Kanban, size(900., 600.));
-            c.set_chat_size(DockKind::Automations, size(700., 500.));
-            c.dock(chats[0], superzed_sessions::Phase::New, cx);
-            c.model.frame_mut(chats[1]).unwrap().dock = Some(DockKind::Automations);
-            c.relayout_containers(cx);
-        });
-        let docked = frame_of(&canvas, chats[1], cx);
-        canvas.update(cx, |c, cx| c.remove_nodes(&[a], cx));
-        cx.run_until_parked();
-        let free = frame_of(&canvas, chats[1], cx);
-        assert_eq!(free.dock, None, "la chat delle Automazioni torna libera");
-        assert_eq!((free.origin, free.size), (docked.origin, docked.size), "resta dov'era");
-        assert!(frame_of(&canvas, chats[0], cx).in_kanban(), "la chat del kanban resta agganciata");
-        canvas.read_with(cx, |c, _| {
-            assert_eq!(c.container_node(DockKind::Automations), None);
-            assert_eq!(c.chat_size(DockKind::Kanban), size(900., 600.), "il kanban non cambia");
-            assert_eq!(c.chat_size(DockKind::Automations), kanban_layout::DEFAULT_CHAT_SIZE, "la prossima sezione parte dal default");
-        });
-        assert_eq!(frame_of(&canvas, chats[0], cx).size, size(900., 600.));
+    async fn a_kanban_chat_dropped_on_the_automations_column_goes_back(cx: &mut TestAppContext) {
+        let (canvas, kanban, chats, cx) = kanban_with_claude_chats(1, cx).await;
+        canvas.update(cx, |c, cx| c.dock(chats[0], superzed_sessions::Phase::New, cx));
+        let docked = frame_of(&canvas, chats[0], cx);
+        let kf = frame_of(&canvas, kanban, cx);
+        release_drag_at(&canvas, chats[0], point(kf.origin.x + 100., kf.origin.y + 200.), cx);
+        let back = frame_of(&canvas, chats[0], cx);
+        assert!(back.in_kanban(), "resta agganciata");
+        assert_eq!(back.origin, docked.origin);
+        assert_eq!(
+            canvas.read_with(cx, |c, cx| c.docked_chats(cx)),
+            vec![(chats[0], superzed_sessions::Phase::New)],
+            "stessa fase"
+        );
         close_all(&canvas, cx);
     }
 
-    // Revisione del Task 7: una chat salvata `dock: automations` in un file senza
-    // Automazioni torna libera al caricamento, e le Automazioni di default non la agganciano.
+    // Revisione del Task 7: una chat salvata `dock: automations` senza definizione, in un
+    // file senza kanban, torna libera al caricamento e il kanban di default non la aggancia.
     #[gpui::test]
     async fn stale_automations_dock_is_cleared_on_load(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
@@ -5236,9 +5090,9 @@ mod tests {
             c.finish_load(LoadOutcome::Loaded(file), window, cx);
         });
         cx.run_until_parked();
-        assert_eq!(frame_of(&canvas, NodeId(20), cx).dock, None, "senza Automazioni la chat e' libera");
-        assert!(canvas.read_with(cx, |c, _| c.container_node(DockKind::Automations).is_some()), "default ricreate");
-        assert!(canvas.read_with(cx, |c, _| c.dock_members(DockKind::Automations).is_empty()), "e non la agganciano");
+        assert_eq!(frame_of(&canvas, NodeId(20), cx).dock, None, "senza definizione la chat e' libera");
+        assert!(canvas.read_with(cx, |c, _| c.kanban_node().is_some()), "kanban di default ricreato");
+        assert!(canvas.read_with(cx, |c, _| c.dock_members(DockKind::Automations).is_empty()), "e non la aggancia");
         close_all(&canvas, cx);
     }
 
@@ -5266,10 +5120,12 @@ mod tests {
         let f = frame_of(&canvas, node, cx);
         assert_eq!(f.dock, Some(DockKind::Automations));
         assert_eq!(f.title, "Log produzione");
-        let a = canvas.read_with(cx, |c, _| c.container_node(DockKind::Automations).expect("sezione creata"));
-        let af = frame_of(&canvas, a, cx);
-        let m = canvas.read_with(cx, |c, cx| c.automations_metrics(cx));
-        assert_eq!(f.origin, automations_layout::layout(af.origin, &[node], kanban_layout::DEFAULT_CHAT_SIZE, m).chats[0].1);
+        let kanban = canvas.read_with(cx, |c, _| c.kanban_node().expect("kanban creato"));
+        let kf = frame_of(&canvas, kanban, cx);
+        let m = canvas.read_with(cx, |c, cx| c.kanban_metrics(cx));
+        let l = kanban_layout::layout(kf.origin, &[node], &[], kanban_layout::DEFAULT_CHAT_SIZE, m);
+        assert_eq!(f.origin, l.positions[0].1);
+        assert_eq!(f.origin, point(l.bands[0].1.x, l.bands[0].1.y + m.band), "sotto la sua fascia");
         let data = canvas.read_with(cx, |c, cx| c.node_save_data(node, cx));
         assert_eq!(data["automation"]["name"], "Log produzione");
         assert_eq!(data["automation"]["schedule"], "4h");
@@ -5416,8 +5272,10 @@ mod tests {
         });
         cx.run_until_parked();
         let d = canvas.read_with(cx, |c, _| c.automation(NodeId(2)).cloned().unwrap());
+        assert!(canvas.read_with(cx, |c, _| c.kanban_node().is_some()), "le Automazioni portano il kanban");
+        assert_eq!(frame_of(&canvas, NodeId(2), cx).dock, Some(DockKind::Automations));
         assert!(d.paused && !d.catch_up);
-        assert_eq!(d.last_outcome, Some(crate::automation::Outcome::Notified(2)));
+        assert_eq!(d.last_outcome, Some(crate::automation::Outcome::Ok), "esito «notified:N» di una versione precedente");
         let rows = canvas.read_with(cx, |c, cx| c.automation_rows(cx));
         let broken = rows.iter().find(|r| r.node == NodeId(3)).unwrap();
         assert!(broken.next.is_err(), "frequenza non valida mostrata nella fascia");
@@ -5540,11 +5398,11 @@ mod tests {
 
     // Review Focus 4
     #[gpui::test]
-    async fn closing_the_automations_section_frees_chats_and_drops_definitions(cx: &mut TestAppContext) {
+    async fn closing_the_kanban_frees_automation_chats_and_drops_definitions(cx: &mut TestAppContext) {
         let (canvas, node, cx) = canvas_with_automation(cx).await;
         let docked = frame_of(&canvas, node, cx);
-        let a = canvas.read_with(cx, |c, _| c.container_node(DockKind::Automations).unwrap());
-        canvas.update(cx, |c, cx| c.remove_nodes(&[a], cx));
+        let kanban = canvas.read_with(cx, |c, _| c.kanban_node().unwrap());
+        canvas.update(cx, |c, cx| c.remove_nodes(&[kanban], cx));
         let free = frame_of(&canvas, node, cx);
         assert_eq!(free.dock, None);
         assert_eq!((free.origin, free.size), (docked.origin, docked.size), "resta dov'era, alla sua dimensione");
@@ -6349,30 +6207,6 @@ mod tests {
         close_all(&canvas, cx);
     }
 
-    // Spec §5 Ingresso: la chiave del nodo da' progetto e sorgente; chiave sconosciuta → "esterna".
-    #[gpui::test]
-    async fn notify_from_a_chat_lands_in_the_store_with_project_and_source(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let (_ws, canvas, _fs, cx) = workspace_with_repo(cx, json!({})).await;
-        let init = NodeSessionInit { key: "nk-1".into(), account: "a".into(), account_id: None, session_id: None, phase: superzed_sessions::Phase::New, times: Default::default() };
-        canvas.update_in(cx, |c, window, cx| c.open_terminal_with_spec(NodeKind::Claude, None, zsh_spec(), Some(init), window, cx));
-        cx.run_until_parked();
-        cx.update(|_, cx| {
-            crate::registry::route_notify("nk-1", json!({"severity": "errore", "title": "boom", "details": "trace"}), cx);
-            crate::registry::route_notify("sconosciuta", json!({"title": "x"}), cx);
-        });
-        cx.run_until_parked();
-        let all = superzed_notifications::NotificationFilter { project: None, include_archived: true };
-        let list = cx.update(|_, cx| superzed_notifications::NotificationStore::global(cx).unwrap().read(cx).list(&all));
-        let boom = list.iter().find(|n| n.title == "boom").expect("boom");
-        assert_eq!(boom.project_root.as_deref(), Some(Path::new("/repo")));
-        assert_eq!((boom.source.as_str(), boom.severity), ("chat", superzed_notifications::Severity::Error));
-        assert!(std::fs::read_to_string(boom.details_path.as_ref().unwrap()).unwrap().contains("trace"));
-        let x = list.iter().find(|n| n.title == "x").expect("x");
-        assert_eq!((x.project_root.clone(), x.source.as_str()), (None, "external"));
-        close_all(&canvas, cx);
-    }
-
     // Spec §5 Risolvi: la chat nasce in Nuove e il prompt e' nel comando di lancio.
     #[gpui::test]
     async fn chat_with_prompt_starts_in_new_with_the_prompt_in_the_launch_command(cx: &mut TestAppContext) {
@@ -6516,7 +6350,7 @@ mod tests {
         assert!(!free.in_kanban());
         assert_eq!(free.origin, docked.origin);
         assert_eq!(free.size, docked.size, "resta com'era: le chat liberate non si sovrappongono");
-        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size(DockKind::Kanban)), kanban_layout::DEFAULT_CHAT_SIZE);
+        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size()), kanban_layout::DEFAULT_CHAT_SIZE);
         assert!(canvas.read_with(cx, |c, _| c.terminals.contains_key(&chats[0])), "il processo resta");
         close_all(&canvas, cx);
     }
@@ -6764,7 +6598,6 @@ mod tests {
     #[test]
     fn legacy_default_titles_are_shown_in_english() {
         assert_eq!(legacy_title(NodeKind::Note, "nota"), "note");
-        assert_eq!(legacy_title(NodeKind::Automations, "automazioni"), "automations");
         assert_eq!(legacy_title(NodeKind::Shell, "nota"), "nota");
         assert_eq!(legacy_title(NodeKind::Note, "spesa"), "spesa");
     }
@@ -6856,12 +6689,14 @@ mod tests {
         close_all(&canvas, cx);
     }
 
-    // il kanban e' piu' largo della finestra di test: lo si porta in alto a sinistra,
-    // cosi' le prime colonne sono dentro la finestra
+    // il kanban e' piu' largo della finestra di test: lo si porta in alto a sinistra a
+    // partire dalla prima colonna di fase (Others), cosi' le prime fasi sono dentro la
+    // finestra; la colonna delle Automazioni resta fuori a sinistra
     fn show_kanban_top_left(canvas: &Entity<CanvasView>, kanban: NodeId, cx: &mut VisualTestContext) {
         let k = frame_of(canvas, kanban, cx);
         canvas.update(cx, |c, cx| {
-            c.viewport.offset = point(20. - k.origin.x, 20. - k.origin.y);
+            let others = column_x(&k, superzed_sessions::Phase::Others, c.chat_size());
+            c.viewport.offset = point(20. - others * c.viewport.zoom, 20. - k.origin.y * c.viewport.zoom);
             c.viewport_changed(cx);
         });
         redraw(cx);
@@ -6974,8 +6809,8 @@ mod tests {
         let (canvas, kanban, chats, cx) = kanban_with_claude_chats(1, cx).await;
         let k = frame_of(&canvas, kanban, cx);
         canvas.update(cx, |c, cx| {
-            // kanban in alto a sinistra della viewport, chat sulla colonna Analysis
-            c.viewport.offset = point(20. - k.origin.x, 20. - k.origin.y);
+            // prima colonna di fase in alto a sinistra della viewport, chat sulla colonna Analysis
+            c.viewport.offset = point(20. - column_x(&k, superzed_sessions::Phase::Others, kanban_layout::DEFAULT_CHAT_SIZE), 20. - k.origin.y);
             let f = c.model.frame(chats[0]).unwrap().clone();
             let target = point(column_x(&k, superzed_sessions::Phase::Analysis, kanban_layout::DEFAULT_CHAT_SIZE) + 0.5 * kanban_layout::column_width(kanban_layout::DEFAULT_CHAT_SIZE), k.origin.y + 150.);
             c.model.frame_mut(chats[0]).unwrap().origin = point(target.x - f.size.width / 2., target.y - 10.);
@@ -7130,7 +6965,7 @@ mod tests {
         cx.run_until_parked();
         let chat = frame_of(&canvas, NodeId(2), cx);
         assert!(chat.in_kanban());
-        assert_eq!(chat.origin.x, 5. * kanban_layout::column_width(kanban_layout::DEFAULT_CHAT_SIZE) + kanban_layout::GAP, "colonna Piano");
+        assert_eq!(chat.origin.x, 6. * kanban_layout::column_width(kanban_layout::DEFAULT_CHAT_SIZE) + kanban_layout::GAP, "colonna Piano");
         canvas.update(cx, |c, cx| c.cycle_color(&[NodeId(2)], cx));
         cx.executor().advance_clock(SAVE_DEBOUNCE * 2);
         cx.run_until_parked();
@@ -7225,13 +7060,14 @@ mod tests {
         cx.update(|_, cx| theme_settings::adjust_ui_font_size(cx, |_| px(24.)));
         redraw(cx);
         cx.update(|window, _| assert_eq!(window.rem_size(), px(24.), "rem dal font aggiustato"));
-        let m = canvas.read_with(cx, |c, cx| c.automations_metrics(cx));
-        assert_eq!(m, automations_layout::Metrics::for_rem(24.));
-        let a = canvas.read_with(cx, |c, _| c.container_node(DockKind::Automations).unwrap());
-        let af = frame_of(&canvas, a, cx);
-        let l = automations_layout::layout(af.origin, &[node], kanban_layout::DEFAULT_CHAT_SIZE, m);
-        assert_eq!(af.size, l.size, "la sezione segue il font");
-        assert_eq!(frame_of(&canvas, node, cx).origin, l.chats[0].1, "la chat sta sotto la fascia piu' alta");
+        let m = canvas.read_with(cx, |c, cx| c.kanban_metrics(cx));
+        assert_eq!(m, kanban_layout::Metrics::for_rem(24.));
+        let band = canvas.read_with(cx, |c, cx| c.automation_rows(cx).remove(0).band);
+        assert_eq!(
+            frame_of(&canvas, node, cx).origin,
+            point(band.x, band.y + 144.),
+            "la chat sta sotto la fascia piu' alta"
+        );
         let after = frame_of(&canvas, chat, cx).origin.y - frame_of(&canvas, kanban, cx).origin.y;
         assert!(after > before, "la chat del kanban scende sotto l'intestazione piu' alta: {before} -> {after}");
         close_all(&canvas, cx);
@@ -7313,17 +7149,17 @@ mod tests {
         let start = frame_of(&canvas, kanban, cx);
         let press = mouse_press_at(point(px(0.), px(0.)));
         canvas.update(cx, |c, cx| c.on_resize_mouse_down(kanban, &press, cx));
-        // +800 in larghezza: 100 per colonna; +200 in altezza: 100 per ognuna delle 2 righe
-        drag_to(&canvas, point(px(800.), px(200.)), cx);
+        // +900 in larghezza: 100 per colonna; +200 in altezza: 100 per ognuna delle 2 righe
+        drag_to(&canvas, point(px(900.), px(200.)), cx);
         let d = kanban_layout::DEFAULT_CHAT_SIZE;
         let want = size(d.width + 100., d.height + 100.);
-        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size(DockKind::Kanban)), want);
+        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size()), want);
         let k = frame_of(&canvas, kanban, cx);
         assert_eq!(k.origin, start.origin);
         let chats_now = canvas.read_with(cx, |c, cx| c.docked_chats(cx));
         let km = canvas.read_with(cx, |c, cx| c.kanban_metrics(cx));
-        assert_eq!(k.size, kanban_layout::layout(k.origin, &chats_now, want, km).size, "kanban esatto dal layout");
-        assert_eq!(k.size, size(start.size.width + 800., start.size.height + 200.));
+        assert_eq!(k.size, kanban_layout::layout(k.origin, &[], &chats_now, want, km).size, "kanban esatto dal layout");
+        assert_eq!(k.size, size(start.size.width + 900., start.size.height + 200.));
         let (a, b, s) = (frame_of(&canvas, chats[0], cx), frame_of(&canvas, chats[1], cx), frame_of(&canvas, chats[2], cx));
         assert_eq!((a.size, b.size, s.size), (want, want, want), "chat piu' grandi");
         let g = kanban_layout::GAP;
@@ -7331,10 +7167,10 @@ mod tests {
         assert_eq!(s.origin.x, column_x(&k, superzed_sessions::Phase::Spec, want) + g, "colonna Spec riposizionata");
         // troppo piccolo: al minimo
         drag_to(&canvas, point(px(-100_000.), px(-100_000.)), cx);
-        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size(DockKind::Kanban)), kanban_layout::MIN_CHAT_SIZE);
+        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size()), kanban_layout::MIN_CHAT_SIZE);
         assert_eq!(frame_of(&canvas, chats[0], cx).size, kanban_layout::MIN_CHAT_SIZE);
         let k = frame_of(&canvas, kanban, cx);
-        assert_eq!(k.size, kanban_layout::layout(k.origin, &chats_now, kanban_layout::MIN_CHAT_SIZE, km).size);
+        assert_eq!(k.size, kanban_layout::layout(k.origin, &[], &chats_now, kanban_layout::MIN_CHAT_SIZE, km).size);
         canvas.update(cx, |c, cx| c.finish_node_drag(cx));
         assert_eq!(frame_of(&canvas, chats[0], cx).size, kanban_layout::MIN_CHAT_SIZE, "resta dopo il rilascio");
         // il drop su una colonna usa le colonne ridotte
@@ -7453,7 +7289,7 @@ mod tests {
         });
         drag_to(&canvas, point(px(0.), px(200.)), cx);
         let d = kanban_layout::DEFAULT_CHAT_SIZE;
-        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size(DockKind::Kanban)), size(d.width, d.height + 100.), "+200 diviso le 2 righe del mouse-down");
+        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size()), size(d.width, d.height + 100.), "+200 diviso le 2 righe del mouse-down");
         canvas.update(cx, |c, cx| c.finish_node_drag(cx));
         close_all(&canvas, cx);
     }
@@ -7499,13 +7335,13 @@ mod tests {
             redraw(cx);
         }
         // con un trascinamento vero le chat crescono
-        let before = canvas.read_with(cx, |c, _| c.chat_size(DockKind::Kanban));
+        let before = canvas.read_with(cx, |c, _| c.chat_size());
         let from = grip.center();
         cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_move(from + point(px(60.), px(0.)), MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_up(from + point(px(60.), px(0.)), MouseButton::Left, Modifiers::default());
         redraw(cx);
-        let after = canvas.read_with(cx, |c, _| c.chat_size(DockKind::Kanban));
+        let after = canvas.read_with(cx, |c, _| c.chat_size());
         assert!(after.width > before.width, "zoom {zoom}: {before:?} → {after:?}");
         close_all(&canvas, cx);
     }
@@ -7551,7 +7387,7 @@ mod tests {
             c.viewport.zoom = 1.0;
             c.on_resize_mouse_down(NodeId(1), &mouse_press_at(point(px(0.), px(0.))), cx);
         });
-        drag_to(&canvas, point(px(-800.), px(-100.)), cx);
+        drag_to(&canvas, point(px(-900.), px(-100.)), cx);
         canvas.update(cx, |c, cx| c.finish_node_drag(cx));
         cx.executor().advance_clock(SAVE_DEBOUNCE * 2);
         cx.run_until_parked();
@@ -7571,16 +7407,16 @@ mod tests {
         }))
         .unwrap();
         canvas.update_in(cx, |c, window, cx| {
-            c.set_chat_size(DockKind::Kanban, size(1234., 999.));
+            c.set_chat_size(size(1234., 999.));
             c.persist.as_mut().unwrap().loaded = false;
             c.finish_load(LoadOutcome::Loaded(file), window, cx);
         });
         cx.run_until_parked();
-        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size(DockKind::Kanban)), kanban_layout::MIN_CHAT_SIZE, "sotto il minimo: al minimo");
+        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size()), kanban_layout::MIN_CHAT_SIZE, "sotto il minimo: al minimo");
         // chiuso e riaperto: un kanban nuovo parte dal default
         canvas.update(cx, |c, cx| c.remove_nodes(&[NodeId(3)], cx));
         let k = canvas.update_in(cx, |c, window, cx| c.open_kanban(window, cx));
-        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size(DockKind::Kanban)), kanban_layout::DEFAULT_CHAT_SIZE);
+        assert_eq!(canvas.read_with(cx, |c, _| c.chat_size()), kanban_layout::DEFAULT_CHAT_SIZE);
         assert_eq!(
             canvas.read_with(cx, |c, cx| c.node_save_data(k, cx)),
             json!({"chat_size": [800.0, 560.0]})
@@ -8674,13 +8510,12 @@ mod tests {
         assert_eq!(canvas.read_with(cx, |c, _| c.automation(node).unwrap().last_run), Some(at(9, 0)));
         assert!(std::fs::read_to_string(&pty).unwrap().starts_with("\x15/clear\r"), "ctrl-u prima del /clear");
         store(cx).update(cx, |s, cx| s.apply(hook(&key, json!({"hook_event_name": "SessionStart", "session_id": "s1", "source": "clear"})), cx));
-        let text = wait_for_file(&pty, "superzed-notify", cx);
-        assert!(text.contains("Leggi i log"));
+        wait_for_file(&pty, "Leggi i log", cx);
         assert_eq!(canvas.read_with(cx, |c, _| c.automation_phase(node)), Some(RunPhase::Running));
         // l'Invio arriva dopo il paste, non insieme
         cx.executor().advance_clock(super::automations::ENTER_DELAY);
         let text = wait_for_text(&pty, "invio dopo il prompt", |t| t.ends_with('\r'), cx);
-        assert!(text.ends_with("notificare nulla.\x1b[201~\r"), "{text:?}");
+        assert!(text.ends_with("Leggi i log\x1b[201~\r"), "{text:?}");
         close_all(&canvas, cx);
     }
 
@@ -8696,13 +8531,14 @@ mod tests {
             });
         });
         redraw(cx);
-        let m = canvas.read_with(cx, |c, cx| c.automations_metrics(cx));
-        assert_eq!(m, automations_layout::Metrics::for_rem(24.));
-        let a = canvas.read_with(cx, |c, _| c.container_node(DockKind::Automations).unwrap());
-        let af = frame_of(&canvas, a, cx);
-        let l = automations_layout::layout(af.origin, &[node], kanban_layout::DEFAULT_CHAT_SIZE, m);
-        assert_eq!(af.size, l.size, "la sezione si ridimensiona al cambio del font");
-        assert_eq!(frame_of(&canvas, node, cx).origin, l.chats[0].1, "la chat sta sotto la fascia piu' alta");
+        let m = canvas.read_with(cx, |c, cx| c.kanban_metrics(cx));
+        assert_eq!(m, kanban_layout::Metrics::for_rem(24.));
+        let band = canvas.read_with(cx, |c, cx| c.automation_rows(cx).remove(0).band);
+        assert_eq!(
+            frame_of(&canvas, node, cx).origin,
+            point(band.x, band.y + 144.),
+            "la chat sta sotto la fascia piu' alta"
+        );
         let row = canvas.read_with(cx, |c, cx| c.automation_rows(cx).remove(0));
         assert_eq!(row.height, 144.);
         let zoom = canvas.read_with(cx, |c, _| c.viewport.zoom);
@@ -8759,33 +8595,24 @@ mod tests {
         close_all(&canvas, cx);
     }
 
-    // Criteri 4 e 3: le notifiche della chat durante l'esecuzione danno l'esito notified:N,
-    // con la sorgente = nome dell'automazione; nessuna campana, nessuna fase.
+    // Criteri 4 e 3: un turno finito chiude l'esecuzione come riuscita; nessuna campana,
+    // nessuna fase.
     #[gpui::test]
-    async fn outcome_counts_notifications_and_the_chat_never_rings(cx: &mut TestAppContext) {
+    async fn a_finished_run_succeeds_and_the_chat_never_rings(cx: &mut TestAppContext) {
         let (canvas, node, key, dir, cx) = automation_chat(cx).await;
         canvas.update(cx, |c, cx| c.automation_tick(cx));
         wait_for_file(&dir.path().join("pty.txt"), "/clear\r", cx);
         store(cx).update(cx, |s, cx| s.apply(hook(&key, json!({"hook_event_name": "SessionStart", "session_id": "s1", "source": "clear"})), cx));
         cx.run_until_parked();
-        cx.update(|_, cx| {
-            crate::registry::route_notify(&key, json!({"severity": "errore", "title": "a"}), cx);
-            crate::registry::route_notify(&key, json!({"severity": "info", "title": "b"}), cx);
-        });
         store(cx).update(cx, |s, cx| {
             s.apply(hook(&key, json!({"hook_event_name": "PreToolUse", "tool_name": "Skill", "tool_input": {"skill": "brainstorming"}})), cx);
             s.apply(hook(&key, json!({"hook_event_name": "Stop"})), cx);
         });
         cx.run_until_parked();
         let d = canvas.read_with(cx, |c, _| c.automation(node).cloned().unwrap());
-        assert_eq!(d.last_outcome, Some(crate::automation::Outcome::Notified(2)));
+        assert_eq!(d.last_outcome, Some(crate::automation::Outcome::Ok));
         assert_eq!(canvas.read_with(cx, |c, cx| c.attention(cx)), superzed_sessions::Attention::None, "nessuna campana");
         assert_eq!(store(cx).read_with(cx, |s, _| s.get(&key).unwrap().phase), superzed_sessions::Phase::New, "nessuna fase");
-        let all = superzed_notifications::NotificationFilter { project: None, include_archived: true };
-        let sources: Vec<String> = cx.update(|_, cx| {
-            superzed_notifications::NotificationStore::global(cx).unwrap().read(cx).list(&all).into_iter().map(|n| n.source).collect()
-        });
-        assert!(sources.iter().filter(|s| *s == "Log").count() == 2, "{sources:?}");
         close_all(&canvas, cx);
     }
 
@@ -8952,7 +8779,7 @@ mod tests {
         store(cx).update(cx, |s, cx| s.apply(hook(&key, json!({"hook_event_name": "SessionStart", "session_id": "s0", "source": "clear"})), cx));
         let text = wait_for_file(&pty, "\x1b[201~", cx);
         assert_eq!(canvas.read_with(cx, |c, _| c.automation_phase(node)), Some(RunPhase::Running));
-        assert!(text.contains("\x1b[200~Leggi i log\n\nAl termine"), "{text:?}");
+        assert!(text.contains("\x1b[200~Leggi i log\x1b[201~"), "{text:?}");
         // un secondo /clear (id nuovo) durante l'esecuzione non rimanda il prompt
         store(cx).update(cx, |s, cx| s.apply(hook(&key, json!({"hook_event_name": "SessionStart", "session_id": "s1", "source": "clear"})), cx));
         let text = pty_after_a_while(&pty, cx);

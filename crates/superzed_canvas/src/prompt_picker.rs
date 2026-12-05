@@ -14,27 +14,9 @@ use workspace::{ModalView, Toast, Workspace, notifications::NotificationId};
 pub const GLOBAL_DIR_NAME: &str = "prompts";
 pub const PROJECT_DIR: &str = ".superzed/prompts";
 
-/// Istruzioni fisse accodate a ogni prompt della libreria, come `NOTIFY_INSTRUCTIONS`
-/// per le automazioni: la regola base di sicurezza non va riscritta in ogni file.
+/// Istruzioni fisse accodate a ogni prompt della libreria: la regola base di sicurezza
+/// non va riscritta in ogni file.
 pub const LIBRARY_INSTRUCTIONS: &str = "Regole di questa sessione: lavora in sola lettura salvo dove il prompt sopra dice esplicitamente altrimenti. Nessuna azione distruttiva, nessun comando che cambi lo stato di un sistema, nessun commit, nessun push, nessun checkout di branch, nessuna scrittura su GitHub senza che l'utente l'abbia confermata in chat dopo aver visto cosa verrà scritto.";
-
-pub const DEFAULT_NOTIFICATIONS_REPORT: &str = r#"---
-name: Report notifiche
-description: legge le notifiche attive di questo progetto, le raggruppa per causa, verifica cosa è ancora vero e dà un report con priorità
----
-Analizza le notifiche di superzed per il progetto `{project_dir}`.
-
-Le notifiche stanno in `{notifications_dir}/notifications.json` (campo `notifications`, una voce per notifica: `id`, `created_at`, `severity`, `title`, `summary`, `details_path`, `project_root`, `source`, `state`). Considera solo quelle con `project_root` uguale a `{project_dir}` e `state` attivo (non archiviate). Per ogni notifica leggi anche il file in `details_path` se c'è.
-
-Procedi così:
-1. Raggruppa per causa, non per riga: dieci notifiche dello stesso allarme sono un problema solo. Nomina ogni gruppo con la causa, non con il titolo della prima notifica.
-2. Per ogni gruppo verifica nel codice di questo repo, e nei log o nei file che le notifiche citano, se il problema è ancora vero oggi. Segna ogni gruppo come «verificato ancora aperto», «verificato risolto» o «non verificabile da qui», dicendo cosa hai guardato.
-3. Scrivi il report in questo ordine, con questi titoli: **Urgente** (cosa e perché, con la prova), **Già risolto** (con la prova), **Rumore da archiviare** (perché è rumore), **Manca per decidere** (cosa dovrei sapere). Ogni voce: una riga di prova e una riga di azione proposta. Non ripetere l'elenco delle notifiche.
-4. Non archiviare, non modificare e non eseguire nulla che cambi stato: le decisioni le prendo io dal pannello delle notifiche.
-"#;
-
-/// Nome del file e contenuto dei prompt installati quando la directory globale manca.
-pub const DEFAULT_FILES: [(&str, &str); 1] = [("report-notifiche.md", DEFAULT_NOTIFICATIONS_REPORT)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptOrigin {
@@ -116,12 +98,11 @@ pub fn parse_prompt_file(path: &Path, text: &str, origin: PromptOrigin) -> Optio
 
 pub struct Placeholders {
     pub project_dir: Option<PathBuf>,
-    pub notifications_dir: PathBuf,
 }
 
 /// Segnaposto sostituiti ovunque, poi il suffisso di sicurezza dopo una riga vuota.
 pub fn full_prompt(body: &str, placeholders: &Placeholders) -> String {
-    let mut text = body.trim().replace("{notifications_dir}", &placeholders.notifications_dir.to_string_lossy());
+    let mut text = body.trim().to_string();
     if let Some(project) = &placeholders.project_dir {
         text = text.replace("{project_dir}", &project.to_string_lossy());
     }
@@ -173,23 +154,9 @@ async fn read_prompt_dir(fs: &Arc<dyn Fs>, dir: &Path, origin: PromptOrigin) -> 
     entries
 }
 
-async fn install_defaults(fs: &Arc<dyn Fs>, dir: &Path) -> anyhow::Result<()> {
-    fs.create_dir(dir).await?;
-    for (file, text) in DEFAULT_FILES {
-        fs.atomic_write(dir.join(file), text.to_string()).await?;
-    }
-    Ok(())
-}
-
 /// Progetto prima, poi globali, ciascun gruppo per nome; un nome presente in entrambi
-/// (senza distinguere le maiuscole) tiene solo quello di progetto. Directory globale
-/// assente: creata con i prompt di default.
+/// (senza distinguere le maiuscole) tiene solo quello di progetto.
 pub async fn load_prompts(fs: Arc<dyn Fs>, global_dir: &Path, project_root: Option<&Path>) -> Vec<PromptEntry> {
-    if !fs.is_dir(global_dir).await {
-        if let Err(error) = install_defaults(&fs, global_dir).await {
-            log::warn!("superzed prompts: default non installati in {}: {error:#}", global_dir.display());
-        }
-    }
     let mut entries = match project_root {
         Some(root) => read_prompt_dir(&fs, &root.join(PROJECT_DIR), PromptOrigin::Project).await,
         None => Vec::new(),
@@ -287,12 +254,7 @@ pub fn new_claude_from_prompt_picker(workspace: &mut Workspace, window: &mut Win
                 );
                 return;
             }
-            // Lo store e' la fonte vera della directory: i prompt devono puntare dove
-            // scrive davvero, non a un percorso ricalcolato.
-            let notifications_dir = superzed_notifications::NotificationStore::global(cx)
-                .map(|store| store.read(cx).dir().to_path_buf())
-                .unwrap_or_else(|| paths::data_dir().join("notifications"));
-            let placeholders = Placeholders { project_dir: project_root.clone(), notifications_dir };
+            let placeholders = Placeholders { project_dir: project_root.clone() };
             open_prompt_picker(
                 workspace,
                 entries,
@@ -376,10 +338,10 @@ mod tests {
 
     #[test]
     fn frontmatter_name_description_and_body() {
-        let text = "---\nname: Report notifiche\ndescription: legge le notifiche\nextra: ignorata\n---\nCorpo del prompt\n";
-        let entry = parse_prompt_file(Path::new("/g/report-notifiche.md"), text, PromptOrigin::Global).unwrap();
-        assert_eq!(entry.name, "Report notifiche");
-        assert_eq!(entry.description, "legge le notifiche");
+        let text = "---\nname: Report log\ndescription: legge i log\nextra: ignorata\n---\nCorpo del prompt\n";
+        let entry = parse_prompt_file(Path::new("/g/report-log.md"), text, PromptOrigin::Global).unwrap();
+        assert_eq!(entry.name, "Report log");
+        assert_eq!(entry.description, "legge i log");
         assert_eq!(entry.body, "Corpo del prompt");
         assert_eq!(entry.origin, PromptOrigin::Global);
     }
@@ -414,25 +376,16 @@ mod tests {
 
     #[test]
     fn placeholders_are_replaced_everywhere_and_the_suffix_is_appended_once() {
-        let placeholders = Placeholders { project_dir: Some(PathBuf::from("/repo")), notifications_dir: PathBuf::from("/data/notifications") };
-        let out = full_prompt("A `{project_dir}` e `{notifications_dir}/notifications.json`, ancora {project_dir}.", &placeholders);
-        assert_eq!(out, format!("A `/repo` e `/data/notifications/notifications.json`, ancora /repo.\n\n{LIBRARY_INSTRUCTIONS}"));
+        let placeholders = Placeholders { project_dir: Some(PathBuf::from("/repo")) };
+        let out = full_prompt("A `{project_dir}`, ancora {project_dir}.", &placeholders);
+        assert_eq!(out, format!("A `/repo`, ancora /repo.\n\n{LIBRARY_INSTRUCTIONS}"));
         assert_eq!(out.matches("Regole di questa sessione").count(), 1);
     }
 
     #[test]
     fn project_dir_without_project_stays_literal() {
-        let placeholders = Placeholders { project_dir: None, notifications_dir: PathBuf::from("/d") };
+        let placeholders = Placeholders { project_dir: None };
         assert!(full_prompt("x {project_dir} y", &placeholders).starts_with("x {project_dir} y"));
-    }
-
-    #[test]
-    fn default_prompts_parse() {
-        for (file, text) in DEFAULT_FILES {
-            let entry = parse_prompt_file(Path::new(file), text, PromptOrigin::Global).expect(file);
-            assert!(!entry.description.is_empty(), "{file}");
-            assert!(entry.body.contains("{project_dir}"), "{file}");
-        }
     }
 
     fn names(entries: &[PromptEntry]) -> Vec<(&str, PromptOrigin)> {
@@ -469,21 +422,10 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn missing_global_dir_is_created_with_the_defaults(cx: &mut TestAppContext) {
+    async fn a_missing_global_dir_yields_no_prompts(cx: &mut TestAppContext) {
         let fs = FakeFs::new(cx.executor());
-        let entries = load_prompts(fs.clone(), Path::new("/data/prompts"), None).await;
-        assert_eq!(names(&entries), [("Report notifiche", PromptOrigin::Global)]);
-        assert!(fs.is_file(Path::new("/data/prompts/report-notifiche.md")).await);
-        assert!(!fs.is_file(Path::new("/data/prompts/aggiorna-board.md")).await);
-    }
-
-    #[gpui::test]
-    async fn existing_empty_global_dir_does_not_reinstall_defaults(cx: &mut TestAppContext) {
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree("/data/prompts", json!({})).await;
-        let entries = load_prompts(fs.clone(), Path::new("/data/prompts"), None).await;
+        let entries = load_prompts(fs, Path::new("/data/prompts"), None).await;
         assert!(entries.is_empty());
-        assert!(!fs.is_file(Path::new("/data/prompts/report-notifiche.md")).await);
     }
 
     #[gpui::test]

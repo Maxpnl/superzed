@@ -97,7 +97,7 @@ impl CanvasView {
             let p = origin(f);
             (p.x..p.x + f.size.width * zoom).contains(&local.x) && (p.y..p.y + f.size.height * zoom).contains(&local.y)
         })?;
-        if matches!(frame.kind, NodeKind::Kanban | NodeKind::Automations) || self.node_overview(frame.id, cx) {
+        if frame.kind == NodeKind::Kanban || self.node_overview(frame.id, cx) {
             return None;
         }
         // la barra del titolo e' in rem scalati dallo zoom (`render_node`)

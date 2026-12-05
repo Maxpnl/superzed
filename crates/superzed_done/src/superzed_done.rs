@@ -20,7 +20,7 @@ pub use preview::{
 pub use report::{
     Blocker, MAX_ENTRIES, MAX_ENTRY_CHARS, REPORTS_DIR, Report, TRANSCRIPT_SEPARATOR, TouchAction, TouchedIssue,
     chat_prompt, ensure_reports_dir, headless_prompt, parse_report, read_report, report_json,
-    report_markdown, report_path, report_summary, result_path, safe_session_id, write_atomic, write_report,
+    report_markdown, report_path, result_path, safe_session_id, write_atomic, write_report,
 };
 pub use result::{FoundIssue, ItemOutcome, ItemReport, REPORT_CHANGED, ReviewSource, RunResult, review_source};
 
@@ -73,10 +73,6 @@ pub async fn write_and_save(
     WriteRun { result, reports, save_error }
 }
 
-/// Tipo dell'azione «Rivedi» sulle notifiche della pipeline (argomento: id di sessione).
-pub const REVIEW_ACTION: &str = "done_review";
-/// Sorgente delle notifiche della pipeline.
-pub const NOTIFICATION_SOURCE: &str = "Done → GitHub";
 
 /// Chi esegue `gh` e `claude` (finti nei test) e, solo nei test, la cartella usata al
 /// posto della root del progetto (il progetto di test e' su un FakeFs, il report su disco).

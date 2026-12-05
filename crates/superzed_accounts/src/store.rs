@@ -108,8 +108,6 @@ pub struct AccountStore {
     /// Account con `security` ancora aperto: tolto solo quando la lettura torna davvero,
     /// non dal tempo scaduto, cosi' non si accumulano dialoghi del Portachiavi.
     keychain_busy: Arc<Mutex<HashSet<String>>>,
-    /// Chiavi `LowQuota::key` gia' notificate.
-    warned: HashSet<String>,
     sources: AccountSources,
     test_now: Option<DateTime<Utc>>,
     /// Scrittura della cache in attesa o in corso (una alla volta).
@@ -302,7 +300,6 @@ impl AccountStore {
             }
         }
         self.statuses.insert(id.to_string(), status);
-        self.check_low_quota(id, cx);
         cx.emit(AccountEvent::Changed);
         cx.notify();
     }
@@ -346,38 +343,8 @@ impl AccountStore {
         let merged = quota::merge(self.quotas.remove(account_id), quota::from_status_line(rl, self.now()));
         self.quotas.insert(account_id.to_string(), merged);
         self.save_quota_cache(cx);
-        self.check_low_quota(account_id, cx);
         cx.emit(AccountEvent::Changed);
         cx.notify();
-    }
-
-    fn check_low_quota(&mut self, id: &str, cx: &mut Context<Self>) {
-        let (Some(q), Some(account)) = (self.quotas.get(id), self.account(id)) else {
-            return;
-        };
-        let label = account.label.clone();
-        let warnings = quota::low_quota_warnings(q, self.now());
-        for w in warnings {
-            if !self.warned.insert(w.key(id)) {
-                continue;
-            }
-            if let Some(store) = superzed_notifications::NotificationStore::global(cx) {
-                store.update(cx, |n, cx| {
-                    n.add(
-                        superzed_notifications::NewNotification {
-                            severity: superzed_notifications::Severity::Warning,
-                            title: format!("Quota almost used up: {label}"),
-                            summary: w.summary(),
-                            details: None,
-                            suggested_prompt: None,
-                            project_root: None,
-                            source: "superzed".to_string(),
-                        },
-                        cx,
-                    );
-                });
-            }
-        }
     }
 
     /// Rilegge nodeterm, unisce per id (non toglie nulla), salva; torna quanti nuovi.
@@ -628,7 +595,6 @@ pub(crate) fn new_store(
             in_flight: HashSet::default(),
             keychain_gate: Arc::default(),
             keychain_busy: Arc::default(),
-            warned: HashSet::default(),
             sources,
             test_now: None,
             cache_write: None,
@@ -880,22 +846,6 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn low_quota_notifies_once_per_window(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let notifications = cx.update(|cx| superzed_notifications::init_test(cx, dir.path().join("notifications")));
-        let (store, _t, _f) = cx.update(|cx| fixture_store(cx, dir.path(), &[(95., 10.)]));
-        cx.run_until_parked();
-        store.update(cx, |s, cx| s.refresh_due(Duration::ZERO, cx));
-        cx.run_until_parked();
-        let list = notifications.read_with(cx, |n, _| n.list(&Default::default()));
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].title, "Quota almost used up: a1");
-        assert_eq!(list[0].severity, superzed_notifications::Severity::Warning);
-        assert_eq!(list[0].source, "superzed");
-        assert!(list[0].summary.starts_with("5h: 5% left"), "{}", list[0].summary);
-    }
-
     fn status_line(cx: &mut TestAppContext, account: &str, used: f32, resets_at: i64) {
         let sessions = cx.update(|cx| superzed_sessions::SessionStore::global(cx).unwrap());
         sessions.update(cx, |s, cx| {
@@ -912,30 +862,6 @@ mod tests {
             );
         });
         cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    fn status_line_can_trigger_the_low_quota_notification(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let notifications = cx.update(|cx| superzed_notifications::init_test(cx, dir.path().join("notifications")));
-        let (_store, _t, _f, _dir) = setup(cx, &[(30., 10.)]);
-        assert!(notifications.read_with(cx, |n, _| n.list(&Default::default())).is_empty());
-        status_line(cx, "a1", 96., 4070908800);
-        let list = notifications.read_with(cx, |n, _| n.list(&Default::default()));
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].title, "Quota almost used up: a1");
-        assert!(list[0].summary.starts_with("5h: 4% left"), "{}", list[0].summary);
-    }
-
-    #[gpui::test]
-    fn endpoint_and_status_line_share_the_low_quota_notification(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let notifications = cx.update(|cx| superzed_notifications::init_test(cx, dir.path().join("notifications")));
-        // endpoint: reset 2099-01-01T00:00:00Z = 4070908800
-        let (_store, _t, _f, _dir) = setup(cx, &[(95., 10.)]);
-        assert_eq!(notifications.read_with(cx, |n, _| n.list(&Default::default())).len(), 1);
-        status_line(cx, "a1", 97., 4070908800 + 20);
-        assert_eq!(notifications.read_with(cx, |n, _| n.list(&Default::default())).len(), 1, "stessa finestra");
     }
 
     /// Token che si blocca finche' il test non lo libera (come un dialogo del Portachiavi).

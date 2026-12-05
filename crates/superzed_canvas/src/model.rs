@@ -18,7 +18,6 @@ pub enum NodeKind {
     Shell,
     Claude,
     Kanban,
-    Automations,
     /// Pannello di una fonte (GitHub, HyperDX, Zabbix): `source_node`.
     Source,
     /// Attese, worktree e chat del progetto: `status_node`, uno per canvas.
@@ -31,7 +30,8 @@ impl NodeKind {
     }
 }
 
-/// Tipo di contenitore di chat claude (uno per tipo per canvas).
+/// Dove sta una chat claude agganciata al kanban: in una colonna di fase, o nella
+/// colonna delle Automazioni (con la sua fascia di controllo).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DockKind {
@@ -41,14 +41,6 @@ pub enum DockKind {
 
 impl DockKind {
     pub const ALL: [DockKind; 2] = [DockKind::Kanban, DockKind::Automations];
-
-    /// Il tipo di nodo del contenitore.
-    pub fn node_kind(self) -> NodeKind {
-        match self {
-            DockKind::Kanban => NodeKind::Kanban,
-            DockKind::Automations => NodeKind::Automations,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,8 +54,8 @@ pub struct NodeFrame {
     pub color: Option<u8>,
     /// Gruppo opzionale: nel sottoprogetto 1 e' solo salvato, lo usano i successivi.
     pub group: Option<String>,
-    /// Chat claude agganciata a un contenitore (kanban o Automazioni): posizione e
-    /// dimensione le decide il layout del contenitore.
+    /// Chat claude agganciata al kanban (in una fase o nelle Automazioni): posizione e
+    /// dimensione le decide il layout del kanban.
     pub dock: Option<DockKind>,
     /// In evidenza (cmd-g): bordo dorato, in cima alle Sessioni, risparmiato da
     /// «Close idle chats».

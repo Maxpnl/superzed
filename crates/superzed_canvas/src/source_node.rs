@@ -122,7 +122,22 @@ pub fn row_time(kind: Option<SourceKind>, then: DateTime<Local>, now: DateTime<L
     match kind {
         Some(SourceKind::Hyperdx | SourceKind::Zabbix) if then.date_naive() == now.date_naive() => then.format("%H:%M:%S").to_string(),
         Some(SourceKind::Hyperdx | SourceKind::Zabbix) => then.format("%d/%m %H:%M:%S").to_string(),
-        Some(SourceKind::Github) | None => superzed_notifications::relative_time(then, now),
+        Some(SourceKind::Github) | None => relative_time(then, now),
+    }
+}
+
+/// Testo relativo tra due istanti. Un orologio spostato all'indietro (esito negativo) non
+/// produce date assurde: diventa "now".
+fn relative_time(then: DateTime<Local>, now: DateTime<Local>) -> String {
+    let minutes = (now - then).num_minutes();
+    if minutes < 1 {
+        "now".to_string()
+    } else if minutes < 60 {
+        format!("{minutes} min ago")
+    } else if minutes < 24 * 60 {
+        format!("{} h ago", minutes / 60)
+    } else {
+        format!("{} d ago", minutes / (24 * 60))
     }
 }
 

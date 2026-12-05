@@ -17647,7 +17647,6 @@ dependencies = [
  "sha2",
  "superzed_actions",
  "superzed_ipc",
- "superzed_notifications",
  "superzed_sessions",
  "tempfile",
  "theme",
@@ -17691,7 +17690,6 @@ dependencies = [
  "superzed_actions",
  "superzed_done",
  "superzed_ipc",
- "superzed_notifications",
  "superzed_sessions",
  "superzed_sources",
  "task",
@@ -17731,21 +17729,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "superzed_notifications"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "gpui",
- "log",
- "paths",
- "serde",
- "serde_json",
- "tempfile",
- "uuid",
-]
-
-[[package]]
 name = "superzed_sessions"
 version = "0.1.0"
 dependencies = [
@@ -17768,7 +17751,6 @@ dependencies = [
 name = "superzed_sidebar"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "db",
  "editor",
  "fs",
@@ -17784,9 +17766,7 @@ dependencies = [
  "superzed_accounts",
  "superzed_actions",
  "superzed_canvas",
- "superzed_done",
  "superzed_ipc",
- "superzed_notifications",
  "superzed_sessions",
  "superzed_sources",
  "task",
@@ -17814,7 +17794,6 @@ dependencies = [
  "serde",
  "serde_json",
  "smol",
- "superzed_notifications",
  "tempfile",
  "url",
  "util",
@@ -23202,7 +23181,6 @@ dependencies = [
  "superzed_actions",
  "superzed_canvas",
  "superzed_done",
- "superzed_notifications",
  "superzed_sessions",
  "superzed_sidebar",
  "superzed_sources",

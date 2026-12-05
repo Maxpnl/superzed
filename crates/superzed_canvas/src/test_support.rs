@@ -17,10 +17,6 @@ pub fn init_test(cx: &mut TestAppContext) {
         editor::init(cx);
         terminal_view::init(cx);
         superzed_sessions::init_test(cx, std::env::temp_dir().join("superzed-no-claude"), None);
-        superzed_notifications::init_test(
-            cx,
-            std::env::temp_dir().join(format!("superzed-notifications-{}", uuid::Uuid::new_v4())),
-        );
         // mai gh o claude veri: ogni comando fallisce ("comando non previsto") finche' un
         // test non mette i suoi finti con `superzed_done::init_test`
         superzed_done::init_test(

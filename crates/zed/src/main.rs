@@ -767,8 +767,6 @@ fn main() {
         terminal_view::init(cx);
         // superzed: azioni, canvas e sidebar
         superzed_actions::init(cx);
-        // superzed: notifiche (sottoprogetto 6)
-        superzed_notifications::init(cx);
         // superzed: sessioni claude (2a)
         superzed_sessions::init(cx);
         // superzed: account claude, quote e scheduler (sottoprogetto 3)

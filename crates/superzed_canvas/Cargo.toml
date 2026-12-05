@@ -32,7 +32,6 @@ superzed_actions.workspace = true
 # superzed: sessioni claude dei nodi (2a)
 superzed_sessions.workspace = true
 # archivio delle notifiche (canale notify)
-superzed_notifications.workspace = true
 # fonti esterne (sottoprogetto 5A)
 superzed_sources.workspace = true
 # account claude e scheduler (sottoprogetto 3)

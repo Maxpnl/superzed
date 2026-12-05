@@ -1,5 +1,4 @@
 pub mod connection_form;
-pub mod notifications_panel;
 pub mod panel_ui;
 pub mod search_panel;
 pub mod sessions_panel;
@@ -7,7 +6,6 @@ pub mod sources_panel;
 
 use git_ui::git_panel::GitPanel;
 use gpui::{App, AppContext as _};
-use notifications_panel::NotificationsPanel;
 use project_panel::ProjectPanel;
 use search_panel::SearchPanel;
 use sessions_panel::SessionsPanel;
@@ -23,10 +21,8 @@ pub fn init(cx: &mut App) {
             workspace.add_panel(sessions, window, cx);
             let search = cx.new(|cx| SearchPanel::new(window, cx));
             workspace.add_panel(search, window, cx);
-            let sources = cx.new(|cx| SourcesPanel::new(weak.clone(), window, cx));
+            let sources = cx.new(|cx| SourcesPanel::new(weak, window, cx));
             workspace.add_panel(sources, window, cx);
-            let notifications = cx.new(|cx| NotificationsPanel::new(weak, cx));
-            workspace.add_panel(notifications, window, cx);
         }
         workspace.register_action(|ws, action: &SidebarView, window, cx| match action.0 {
             1 => {
@@ -42,9 +38,6 @@ pub fn init(cx: &mut App) {
                 ws.focus_panel::<SearchPanel>(window, cx);
             }
             5 => {
-                ws.focus_panel::<NotificationsPanel>(window, cx);
-            }
-            6 => {
                 ws.focus_panel::<SourcesPanel>(window, cx);
             }
             _ => {}
@@ -65,35 +58,11 @@ pub fn init(cx: &mut App) {
         });
     })
     .detach();
-
-    // una volta per app: errori e critici avvisano (notifica di sistema o toast)
-    if let Some(store) = superzed_notifications::NotificationStore::global(cx) {
-        let bundled = std::env::current_exe().is_ok_and(|p| notifications_panel::is_app_bundle(&p));
-        cx.subscribe(&store, move |store, event, cx| {
-            if let superzed_notifications::NotificationEvent::Added(id) = event
-                && let Some(n) = store.read(cx).get(id).cloned()
-                && n.severity.alerts()
-            {
-                notifications_panel::alert(&n, bundled, cx);
-            }
-        })
-        .detach();
-    }
-    // "Risolvi" sulla notifica di sistema: stesso comportamento del pulsante della card
-    cx.on_system_notification_response(|response, cx| {
-        if response.action_id.as_deref() != Some(notifications_panel::RESOLVE_ACTION) {
-            return;
-        }
-        // l'azione di sistema non porta l'app in primo piano: la si attiva qui (la
-        // finestra del progetto la attiva Risolvi)
-        cx.activate(true);
-        notifications_panel::resolve_in_any_window(&response.tag, None, cx);
-    });
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{notifications_panel::NotificationsPanel, search_panel::SearchPanel, sessions_panel::SessionsPanel};
+    use crate::{search_panel::SearchPanel, sessions_panel::SessionsPanel};
     use gpui::{Focusable, TestAppContext, VisualTestContext};
     use std::path::{Path, PathBuf};
     use serde_json::json;
@@ -108,7 +77,6 @@ mod tests {
             editor::init(cx);
             terminal_view::init(cx);
             superzed_canvas::init(cx);
-            superzed_notifications::init_test(cx, dir.path().to_path_buf());
             crate::init(cx);
         });
         let fs = fs::FakeFs::new(cx.executor());
@@ -139,13 +107,6 @@ mod tests {
             assert_eq!(dock.active_panel_index(), dock.panel_index_for_type::<SearchPanel>());
         });
         cx.dispatch_action(superzed_actions::SidebarView(5));
-        cx.run_until_parked();
-        workspace.read_with(cx, |ws, cx| {
-            let dock = ws.right_dock().read(cx);
-            assert!(dock.is_open());
-            assert_eq!(dock.active_panel_index(), dock.panel_index_for_type::<NotificationsPanel>());
-        });
-        cx.dispatch_action(superzed_actions::SidebarView(6));
         cx.run_until_parked();
         workspace.read_with(cx, |ws, cx| {
             let dock = ws.left_dock().read(cx);
@@ -499,105 +460,6 @@ mod tests {
         assert!(crate::search_panel::deploy_action("   ", false, false, false).is_none());
     }
 
-    async fn notifications_setup(cx: &mut TestAppContext) -> (gpui::Entity<MultiWorkspace>, tempfile::TempDir, &'static mut VisualTestContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_path_buf();
-        cx.update(|cx| {
-            superzed_notifications::init_test(cx, path);
-            cx.set_global(superzed_canvas::ClaudePtyOverride(zsh("claude")));
-            // la piattaforma di test consegna le notifiche di sistema solo con un'identita'
-            cx.set_app_identity("dev.superzed.test", "superzed");
-        });
-        let (mw, cx) = two_projects(cx).await;
-        // `two_projects` lascia attivo /b: si parte da /a, come il progetto "corrente"
-        mw.update_in(cx, |mw, window, cx| workspace::superzed_tabs::activate_project_tab(mw, 0, window, cx));
-        cx.run_until_parked();
-        assert_eq!(
-            mw.read_with(cx, |mw, cx| superzed_canvas::canvas_for(mw.workspace().read(cx)).unwrap().read(cx).project_root_path(cx)),
-            Some("/a".into())
-        );
-        (mw, dir, cx)
-    }
-
-    fn notif(title: &str, severity: superzed_notifications::Severity, project: &str) -> superzed_notifications::NewNotification {
-        superzed_notifications::NewNotification {
-            severity,
-            title: title.into(),
-            summary: "riassunto".into(),
-            details: Some("trace".into()),
-            suggested_prompt: Some("guarda il pool".into()),
-            project_root: Some(project.into()),
-            source: "Log".into(),
-        }
-    }
-
-    fn notifications(cx: &mut VisualTestContext) -> gpui::Entity<superzed_notifications::NotificationStore> {
-        cx.update(|_, cx| superzed_notifications::NotificationStore::global(cx).unwrap())
-    }
-
-    #[gpui::test]
-    async fn cards_are_sorted_colored_and_filtered_by_project(cx: &mut TestAppContext) {
-        use superzed_notifications::Severity::*;
-        let (mw, _dir, cx) = notifications_setup(cx).await;
-        let t = |h| { use chrono::TimeZone as _; chrono::Local.with_ymd_and_hms(2026, 9, 27, h, 0, 0).unwrap() };
-        let store = notifications(cx);
-        store.update(cx, |s, cx| {
-            s.add_at(notif("info", Info, "/a"), t(12), cx);
-            s.add_at(notif("err-old", Error, "/a"), t(9), cx);
-            s.add_at(notif("crit", Critical, "/a"), t(8), cx);
-            s.add_at(notif("err-new", Error, "/a"), t(11), cx);
-            s.add_at(notif("altrove", Critical, "/b"), t(10), cx);
-        });
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        let panel = active.read_with(cx, |ws, cx| ws.panel::<crate::notifications_panel::NotificationsPanel>(cx).unwrap());
-        let titles = |cx: &mut VisualTestContext| panel.read_with(cx, |p, cx| p.cards(cx).into_iter().map(|n| n.title).collect::<Vec<_>>());
-        assert_eq!(titles(cx), ["crit", "err-new", "err-old", "info"], "solo questo progetto, per gravita' poi recenti");
-        panel.update(cx, |p, cx| p.set_all_projects(true, cx));
-        assert_eq!(titles(cx)[0..2], ["altrove", "crit"], "entrambe critiche: prima la piu' recente (10:00 contro 8:00)");
-        // colori dal tema: accento d'errore per Critical (con il suo sfondo), nessuno per Note
-        cx.update(|_, cx| {
-            use ui::ActiveTheme as _;
-            let (status, colors) = (cx.theme().status(), cx.theme().colors());
-            let crit = crate::notifications_panel::card_style(Critical, cx);
-            assert_eq!((crit.accent, crit.background), (Some(status.error), status.error_background));
-            let note = crate::notifications_panel::card_style(Note, cx);
-            assert_eq!((note.accent, note.background, note.icon), (None, colors.elevated_surface_background, None));
-        });
-        // la card e' disegnata con il suo selettore
-        active.update_in(cx, |ws, window, cx| ws.focus_panel::<crate::notifications_panel::NotificationsPanel>(window, cx));
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-        let crit = panel.read_with(cx, |p, cx| p.cards(cx)[0].id.clone());
-        let selector: &'static str = Box::leak(format!("superzed-notification-{crit}").into_boxed_str());
-        assert!(cx.debug_bounds(selector).is_some());
-    }
-
-    #[test]
-    fn notifications_empty_text() {
-        use crate::notifications_panel::empty_text;
-        assert_eq!(empty_text(false, 0), "No notifications");
-        assert_eq!(empty_text(false, 3), "No notifications in this project (3 in others)");
-        assert_eq!(empty_text(true, 0), "No notifications");
-    }
-
-    #[gpui::test]
-    async fn an_empty_project_filter_says_how_many_are_elsewhere(cx: &mut TestAppContext) {
-        use superzed_notifications::Severity::*;
-        let (mw, _dir, cx) = notifications_setup(cx).await;
-        let store = notifications(cx);
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        let panel = active.read_with(cx, |ws, cx| ws.panel::<crate::notifications_panel::NotificationsPanel>(cx).unwrap());
-        let message = |cx: &mut VisualTestContext| panel.read_with(cx, |p, cx| p.empty_message(cx));
-        assert_eq!(message(cx).as_deref(), Some("No notifications"));
-        store.update(cx, |s, cx| {
-            s.add(notif("b1", Error, "/b"), cx);
-            s.add(notif("b2", Info, "/b"), cx);
-        });
-        assert_eq!(message(cx).as_deref(), Some("No notifications in this project (2 in others)"));
-        panel.update(cx, |p, cx| p.set_all_projects(true, cx));
-        assert_eq!(message(cx), None, "con tutti i progetti le card ci sono");
-    }
-
     #[gpui::test]
     async fn sessions_panel_shows_an_empty_state(cx: &mut TestAppContext) {
         let (workspace, _dir, cx) = setup(cx).await;
@@ -723,277 +585,6 @@ mod tests {
         cx.run_until_parked();
     }
 
-    #[gpui::test]
-    async fn archive_hides_the_card_until_show_archived(cx: &mut TestAppContext) {
-        let (mw, _dir, cx) = notifications_setup(cx).await;
-        let id = notifications(cx).update(cx, |s, cx| s.add(notif("x", superzed_notifications::Severity::Warning, "/a"), cx));
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        active.update_in(cx, |ws, window, cx| ws.focus_panel::<crate::notifications_panel::NotificationsPanel>(window, cx));
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-        let selector: &'static str = Box::leak(format!("superzed-notification-archive-{id}").into_boxed_str());
-        let button = cx.debug_bounds(selector).expect("pulsante Archivia");
-        cx.simulate_click(button.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        let panel = active.read_with(cx, |ws, cx| ws.panel::<crate::notifications_panel::NotificationsPanel>(cx).unwrap());
-        assert!(panel.read_with(cx, |p, cx| p.cards(cx).is_empty()));
-        panel.update(cx, |p, cx| p.set_show_archived(true, cx));
-        assert_eq!(panel.read_with(cx, |p, cx| p.cards(cx).len()), 1);
-        assert_eq!(
-            notifications(cx).read_with(cx, |s, _| s.get(&id).unwrap().state),
-            superzed_notifications::NotificationState::Archived
-        );
-    }
-
-    #[gpui::test]
-    async fn resolve_opens_a_chat_in_the_kanban_of_the_notification_project(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let (mw, _dir, cx) = notifications_setup(cx).await;
-        let id = notifications(cx).update(cx, |s, cx| s.add(notif("DB giu'", superzed_notifications::Severity::Error, "/b"), cx));
-        cx.update(|window, cx| crate::notifications_panel::resolve_notification(&mw, &id, window, cx));
-        cx.run_until_parked();
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        let canvas = active.read_with(cx, |ws, _| superzed_canvas::canvas_for(ws).unwrap());
-        assert_eq!(canvas.read_with(cx, |c, cx| c.project_root_path(cx)), Some("/b".into()), "tab del progetto della notifica");
-        let docked = canvas.read_with(cx, |c, cx| c.docked_chats(cx));
-        assert_eq!(docked.len(), 1);
-        assert_eq!(docked[0].1, superzed_sessions::Phase::New);
-        let cmd = canvas.read_with(cx, |c, _| c.last_claude_command().unwrap().to_string());
-        assert!(cmd.contains("Risolvi questo problema segnalato da «Log» (errore): DB giu'"), "{cmd}");
-        assert!(cmd.contains("guarda il pool"));
-        assert_eq!(
-            notifications(cx).read_with(cx, |s, _| s.get(&id).unwrap().state),
-            superzed_notifications::NotificationState::Taken
-        );
-        canvas.update(cx, |c, cx| {
-            let ids: Vec<_> = c.terminal_nodes(cx).into_iter().map(|(id, _)| id).collect();
-            c.remove_nodes(&ids, cx)
-        });
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    async fn resolve_for_a_closed_project_shows_a_toast(cx: &mut TestAppContext) {
-        let (mw, _dir, cx) = notifications_setup(cx).await;
-        let id = notifications(cx).update(cx, |s, cx| s.add(notif("x", superzed_notifications::Severity::Error, "/chiuso"), cx));
-        cx.update(|window, cx| crate::notifications_panel::resolve_notification(&mw, &id, window, cx));
-        cx.run_until_parked();
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        active.read_with(cx, |ws, _| {
-            assert!(ws.has_notification(&workspace::notifications::NotificationId::named("superzed-notification-not-open".into())))
-        });
-        assert_eq!(
-            notifications(cx).read_with(cx, |s, _| s.get(&id).unwrap().state),
-            superzed_notifications::NotificationState::New,
-            "resta nuova"
-        );
-    }
-
-    #[gpui::test]
-    async fn a_notification_action_replaces_resolve_and_opens_the_review(cx: &mut TestAppContext) {
-        use superzed_done::test_support::{REPORT_JSON, SID, write_git_origin};
-        cx.executor().allow_parking();
-        let (mw, _dir, cx) = notifications_setup(cx).await;
-        let root = tempfile::tempdir().unwrap();
-        write_git_origin(root.path());
-        superzed_done::write_report(root.path(), &superzed_done::parse_report(REPORT_JSON, SID).unwrap()).unwrap();
-        let gh = superzed_sources::test_support::FakeRunner::new();
-        cx.update(|_, cx| superzed_done::init_test(cx, gh.clone(), superzed_sources::test_support::FakeRunner::new(), Some(root.path().to_path_buf())));
-        let action = superzed_notifications::NotificationAction { kind: superzed_done::REVIEW_ACTION.into(), label: "Rivedi".into(), arg: SID.into() };
-        let id = notifications(cx).update(cx, |s, cx| s.add_with_action(notif("Report pronto: x", superzed_notifications::Severity::Info, "/a"), action, cx));
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        active.update_in(cx, |ws, window, cx| ws.focus_panel::<crate::notifications_panel::NotificationsPanel>(window, cx));
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-        let resolve: &'static str = Box::leak(format!("superzed-notification-resolve-{id}").into_boxed_str());
-        assert!(cx.debug_bounds(resolve).is_none(), "l'azione prende il posto di Risolvi");
-        let selector: &'static str = Box::leak(format!("superzed-notification-action-{id}").into_boxed_str());
-        let button = cx.debug_bounds(selector).expect("pulsante Rivedi");
-        cx.simulate_click(button.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        let is_open = |cx: &mut VisualTestContext| {
-            let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-            active.read_with(cx, |ws, cx| ws.active_modal::<superzed_canvas::done_review::DoneReviewModal>(cx).is_some())
-        };
-        assert!(is_open(cx), "anteprima nel progetto della notifica");
-        cx.dispatch_action(menu::Cancel);
-        cx.run_until_parked();
-        assert!(!is_open(cx));
-        // «Risolvi» del toast o della notifica di sistema: stessa azione, la notifica resta nuova
-        cx.update(|window, cx| crate::notifications_panel::resolve_notification(&mw, &id, window, cx));
-        cx.run_until_parked();
-        assert!(is_open(cx));
-        assert_eq!(notifications(cx).read_with(cx, |s, _| s.get(&id).unwrap().state), superzed_notifications::NotificationState::New);
-        assert!(gh.calls().is_empty(), "aprire l'anteprima non chiama gh");
-    }
-
-    #[gpui::test]
-    async fn errors_raise_a_system_notification_when_bundled_and_a_toast_otherwise(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let (mw, _dir, cx) = notifications_setup(cx).await;
-        let id = notifications(cx).update(cx, |s, cx| s.add(notif("DB giu'", superzed_notifications::Severity::Critical, "/b"), cx));
-        let n = notifications(cx).read_with(cx, |s, _| s.get(&id).cloned().unwrap());
-        cx.update(|_, cx| crate::notifications_panel::alert(&n, true, cx));
-        let shown = cx.shown_system_notifications();
-        let last = shown.last().expect("notifica di sistema");
-        assert_eq!(last.title.as_ref(), "superzed · b");
-        assert_eq!(last.body.as_ref(), "DB giu'");
-        assert_eq!(last.tag.as_ref(), id.as_str());
-        assert_eq!(last.actions[0].id.as_ref(), crate::notifications_panel::RESOLVE_ACTION);
-        cx.update(|_, cx| crate::notifications_panel::alert(&n, false, cx));
-        cx.run_until_parked();
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        active.read_with(cx, |ws, _| {
-            assert!(ws.has_notification(&workspace::notifications::NotificationId::named(format!("superzed-notification-{id}").into())))
-        });
-        // "Risolvi" sulla notifica di sistema: stesso comportamento del pulsante
-        cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
-            tag: id.clone().into(),
-            action_id: Some(crate::notifications_panel::RESOLVE_ACTION.into()),
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            notifications(cx).read_with(cx, |s, _| s.get(&id).unwrap().state),
-            superzed_notifications::NotificationState::Taken
-        );
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        let canvas = active.read_with(cx, |ws, _| superzed_canvas::canvas_for(ws).unwrap());
-        canvas.update(cx, |c, cx| {
-            let ids: Vec<_> = c.terminal_nodes(cx).into_iter().map(|(id, _)| id).collect();
-            c.remove_nodes(&ids, cx)
-        });
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    async fn clicking_resolve_on_a_card_opens_the_chat_and_marks_it_taken(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let (mw, _dir, cx) = notifications_setup(cx).await;
-        let id = notifications(cx).update(cx, |s, cx| s.add(notif("lento", superzed_notifications::Severity::Warning, "/a"), cx));
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        active.update_in(cx, |ws, window, cx| ws.focus_panel::<crate::notifications_panel::NotificationsPanel>(window, cx));
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-        let selector: &'static str = Box::leak(format!("superzed-notification-resolve-{id}").into_boxed_str());
-        let button = cx.debug_bounds(selector).expect("pulsante Risolvi");
-        cx.simulate_click(button.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        let canvas = active.read_with(cx, |ws, _| superzed_canvas::canvas_for(ws).unwrap());
-        assert_eq!(canvas.read_with(cx, |c, cx| c.docked_chats(cx)).len(), 1);
-        let cmd = canvas.read_with(cx, |c, _| c.last_claude_command().unwrap().to_string());
-        assert!(cmd.contains("(avviso): lento"), "{cmd}");
-        assert_eq!(
-            notifications(cx).read_with(cx, |s, _| s.get(&id).unwrap().state),
-            superzed_notifications::NotificationState::Taken
-        );
-        canvas.update(cx, |c, cx| {
-            let ids: Vec<_> = c.terminal_nodes(cx).into_iter().map(|(id, _)| id).collect();
-            c.remove_nodes(&ids, cx)
-        });
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    async fn resolve_finds_the_project_in_another_window(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let (mw, _dir, cx) = notifications_setup(cx).await;
-        let fs = fs::FakeFs::new(cx.executor());
-        fs.insert_tree("/c", json!({ "f.txt": "" })).await;
-        let pc = project::Project::test(fs, ["/c".as_ref()], cx).await;
-        let other = cx.add_window(|window, cx| MultiWorkspace::test_new(pc, window, cx));
-        cx.run_until_parked();
-        let id = notifications(cx).update(cx, |s, cx| s.add(notif("altra finestra", superzed_notifications::Severity::Info, "/c"), cx));
-        cx.update(|window, cx| crate::notifications_panel::resolve_notification(&mw, &id, window, cx));
-        cx.run_until_parked();
-        let other_ws = other.read_with(cx, |mw, _| mw.workspace().clone()).unwrap();
-        let canvas = other_ws.read_with(cx, |ws, _| superzed_canvas::canvas_for(ws).unwrap());
-        assert_eq!(canvas.read_with(cx, |c, cx| c.docked_chats(cx)).len(), 1, "chat nel kanban della finestra di /c");
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        active.read_with(cx, |ws, _| {
-            assert!(!ws.has_notification(&workspace::notifications::NotificationId::named("superzed-notification-not-open".into())))
-        });
-        assert_eq!(
-            notifications(cx).read_with(cx, |s, _| s.get(&id).unwrap().state),
-            superzed_notifications::NotificationState::Taken
-        );
-        canvas.update(cx, |c, cx| {
-            let ids: Vec<_> = c.terminal_nodes(cx).into_iter().map(|(id, _)| id).collect();
-            c.remove_nodes(&ids, cx)
-        });
-        cx.run_until_parked();
-    }
-
-    // Revisione finale (5): "in lavorazione" solo quando compare la chat di quella
-    // notifica, non un nodo terminale qualunque aperto nel frattempo.
-    #[gpui::test]
-    async fn an_unrelated_new_terminal_does_not_mark_the_notification_taken(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let (mw, _dir, cx) = notifications_setup(cx).await;
-        let id = notifications(cx).update(cx, |s, cx| s.add(notif("x", superzed_notifications::Severity::Error, "/a"), cx));
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        let canvas = active.read_with(cx, |ws, _| superzed_canvas::canvas_for(ws).unwrap());
-        cx.update(|_, cx| crate::notifications_panel::mark_taken_when_created(canvas.clone(), "chiave-della-chat".into(), id.clone(), cx));
-        canvas.update_in(cx, |c, window, cx| {
-            c.open_terminal_with_spec(superzed_canvas::NodeKind::Shell, None, zsh("shell"), None, window, cx)
-        });
-        cx.run_until_parked();
-        assert_eq!(canvas.read_with(cx, |c, cx| c.terminal_nodes(cx).len()), 1);
-        assert_eq!(
-            notifications(cx).read_with(cx, |s, _| s.get(&id).unwrap().state),
-            superzed_notifications::NotificationState::New,
-            "un altro nodo non conta"
-        );
-        canvas.update(cx, |c, cx| {
-            let ids: Vec<_> = c.terminal_nodes(cx).into_iter().map(|(id, _)| id).collect();
-            c.remove_nodes(&ids, cx)
-        });
-        cx.run_until_parked();
-    }
-
-    // Revisione finale (5): Risolvi su una card gia' in lavorazione porta alla sua chat
-    // se c'e' ancora; se e' stata chiusa ne apre una nuova.
-    #[gpui::test]
-    async fn resolve_on_a_taken_card_focuses_its_chat_or_opens_a_new_one(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let (mw, _dir, cx) = notifications_setup(cx).await;
-        let id = notifications(cx).update(cx, |s, cx| s.add(notif("lento", superzed_notifications::Severity::Warning, "/a"), cx));
-        cx.update(|window, cx| crate::notifications_panel::resolve_notification(&mw, &id, window, cx));
-        cx.run_until_parked();
-        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
-        let canvas = active.read_with(cx, |ws, _| superzed_canvas::canvas_for(ws).unwrap());
-        let first: Vec<_> = canvas.read_with(cx, |c, cx| c.terminal_nodes(cx).into_iter().map(|(n, _)| n).collect());
-        assert_eq!(first.len(), 1);
-        assert_eq!(
-            notifications(cx).read_with(cx, |s, _| s.get(&id).unwrap().state),
-            superzed_notifications::NotificationState::Taken
-        );
-        // il focus altrove, poi di nuovo Risolvi: nessuna chat nuova, focus sulla sua
-        canvas.update_in(cx, |c, window, cx| {
-            c.open_terminal_with_spec(superzed_canvas::NodeKind::Shell, None, zsh("shell"), None, window, cx)
-        });
-        cx.run_until_parked();
-        let shell = canvas.read_with(cx, |c, cx| c.terminal_nodes(cx).into_iter().map(|(n, _)| n).find(|n| !first.contains(n)).unwrap());
-        canvas.update_in(cx, |c, window, cx| c.focus_node(shell, window, cx));
-        cx.update(|window, cx| crate::notifications_panel::resolve_notification(&mw, &id, window, cx));
-        cx.run_until_parked();
-        assert_eq!(canvas.read_with(cx, |c, cx| c.terminal_nodes(cx).len()), 2, "nessuna chat nuova");
-        let focused = canvas.read_with(cx, |c, cx| c.node_focus_handle(first[0], cx).unwrap());
-        cx.update(|window, _| assert!(focused.is_focused(window), "focus sulla chat della notifica"));
-        // chat chiusa: Risolvi ne apre una nuova
-        canvas.update(cx, |c, cx| c.remove_nodes(&first, cx));
-        cx.run_until_parked();
-        cx.update(|window, cx| crate::notifications_panel::resolve_notification(&mw, &id, window, cx));
-        cx.run_until_parked();
-        let docked = canvas.read_with(cx, |c, cx| c.docked_chats(cx));
-        assert_eq!(docked.len(), 1, "chat nuova nel kanban");
-        assert!(!first.contains(&docked[0].0));
-        canvas.update(cx, |c, cx| {
-            let ids: Vec<_> = c.terminal_nodes(cx).into_iter().map(|(id, _)| id).collect();
-            c.remove_nodes(&ids, cx)
-        });
-        cx.run_until_parked();
-    }
-
     use crate::connection_form::ConnectionFormModal;
     use crate::sources_panel::SourcesPanel;
     use std::rc::Rc;
@@ -1020,8 +611,8 @@ mod tests {
             superzed_sources::test_support::FixedTunnelCommand::new("/bin/sh", &["-c", "echo boom >&2; exit 1"]),
         );
         let store = cx.update(|cx| superzed_sources::init_test(cx, path, deps));
-        let (workspace, notifications_dir, cx) = setup(cx).await;
-        (workspace, store, secrets, (dir, notifications_dir), cx)
+        let (workspace, setup_dir, cx) = setup(cx).await;
+        (workspace, store, secrets, (dir, setup_dir), cx)
     }
 
     fn github(id: &str) -> Connection {
@@ -1470,12 +1061,6 @@ mod tests {
         assert!(cx.debug_bounds("superzed-sources-banner").is_none());
     }
 
-    #[test]
-    fn bundle_detection() {
-        assert!(crate::notifications_panel::is_app_bundle(std::path::Path::new("/Applications/superzed.app/Contents/MacOS/zed")));
-        assert!(!crate::notifications_panel::is_app_bundle(std::path::Path::new("/Users/u/Progetti/superzed/target/spike/zed")));
-    }
-
     // Task 18: sezione «Limits» in fondo al pannello Sessions.
     fn limits_selector(what: &str) -> &'static str {
         Box::leak(format!("superzed-limits-{what}").into_boxed_str())
@@ -1846,9 +1431,7 @@ mod tests {
     }
 
     /// Canvas con due aree: una chat agganciata al kanban (dove si mette il focus,
-    /// cosi' e' quella l'area "corrente" del canvas) e un nodo libero (l'altra area
-    /// esistente); niente contenitore delle Automazioni (`DefaultContainers(false)`),
-    /// cosi' il ciclo ha solo due aree fra cui muoversi, senza ambiguita'.
+    /// cosi' e' quella l'area "corrente" del canvas) e un nodo libero (l'altra area).
     async fn workspace_with_two_canvas_areas(
         cx: &mut TestAppContext,
     ) -> (
@@ -1883,7 +1466,7 @@ mod tests {
         // (con `DefaultContainers(false)` non nasce da solo): niente vero `claude`, il
         // comando e' un semplice zsh come nelle altre chat fittizie di questo modulo
         canvas.update_in(cx, |c, window, cx| {
-            c.ensure_container(superzed_canvas::DockKind::Kanban, cx);
+            c.ensure_kanban(cx);
             c.open_terminal_with_spec(superzed_canvas::NodeKind::Claude, None, zsh("chat"), None, window, cx)
         });
         cx.run_until_parked();
