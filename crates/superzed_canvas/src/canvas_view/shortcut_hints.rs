@@ -736,7 +736,7 @@ mod tests {
         wait(cx, 150);
         assert!(panel_shown(cx), "cmd tenuto oltre il ritardo");
         let shown = shown_labels(&canvas, cx);
-        assert!(shown.contains(&ARROWS_LABEL));
+        assert!(!shown.contains(&ARROWS_LABEL), "le cmd+frecce non sono di superzed: {shown:?}");
         // dal keymap vero, con il focus in una chat del kanban
         for label in [
             "New chat, choose account",
@@ -826,12 +826,12 @@ mod tests {
         wait(cx, HINT_DELAY_MS + 50);
         assert!(panel_shown(cx));
         let all = shown_labels(&canvas, cx);
-        assert!(all.contains(&ARROWS_LABEL) && all.contains(&"Next area"), "{all:?}");
+        assert!(all.contains(&"Focus canvas") && all.contains(&"Next area"), "{all:?}");
         cx.simulate_modifiers_change(cmd_alt());
         assert!(panel_shown(cx), "resta visibile con cmd premuto");
         let narrowed = shown_labels(&canvas, cx);
         assert!(narrowed.contains(&"Next area"), "{narrowed:?}");
-        assert!(!narrowed.contains(&ARROWS_LABEL), "{narrowed:?}");
+        assert!(!narrowed.contains(&"Focus canvas"), "{narrowed:?}");
         cx.simulate_modifiers_change(Modifiers::default());
         close_all(&canvas, cx);
     }
