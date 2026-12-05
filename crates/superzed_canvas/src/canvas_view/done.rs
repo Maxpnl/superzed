@@ -252,7 +252,11 @@ impl CanvasView {
 
     /// Chat del kanban in Fatto (menu "GitHub…").
     pub fn is_done_chat(&self, node: NodeId, cx: &App) -> bool {
-        self.is_kanban_chat(node) && self.session_of(node, cx).is_some_and(|s| s.phase == superzed_sessions::Phase::Done)
+        let phase = match self.dormant.get(&node) {
+            Some(view) => Some(view.read(cx).saved().phase),
+            None => self.session_of(node, cx).map(|s| s.phase),
+        };
+        self.is_kanban_chat(node) && phase == Some(superzed_sessions::Phase::Done)
     }
 
     /// claude non ha ancora mandato `SessionStart`: si aspetta come una chat occupata.
@@ -525,7 +529,9 @@ impl CanvasView {
 
     /// Voce "GitHub…" del menu di una chat in Fatto: l'anteprima se il report c'e', se no lo chiede.
     pub fn github_for_node(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session_id) = self.session_of(node, cx).and_then(|s| s.session_id) else {
+        let dormant = self.dormant.get(&node).map(|view| view.read(cx).saved().session_id.clone());
+        let Some(session_id) = dormant.clone().unwrap_or_else(|| self.session_of(node, cx).and_then(|s| s.session_id))
+        else {
             return;
         };
         let has_report = DoneEnv::get(cx)
@@ -533,6 +539,10 @@ impl CanvasView {
             .is_some_and(|root| superzed_done::review_source(&root, &session_id).is_ok());
         if has_report {
             self.open_done_review(&session_id, window, cx);
+        } else if dormant.is_some() {
+            // il report si chiede alla chat: va svegliata
+            self.wake_chat(node, window, cx);
+            self.notice("The chat was paused: it is resuming, try again once it is ready".to_string(), cx);
         } else {
             self.start_done_pipeline(node, cx);
             self.warn("Report in progress: the chat title bar shows when it is ready".into(), cx);
@@ -1243,6 +1253,46 @@ pub(crate) mod tests {
         wait_for_file(&pty(&chat), "\x1b[201~", cx);
         assert_eq!(chat.canvas.read_with(cx, |c, _| c.done_stage(chat.node)), Some(DoneStage::Prompted));
         close_all(&chat.canvas, cx);
+    }
+
+    // chat addormentata in Fatto: «GitHub…» apre il report salvato senza svegliarla, e la
+    // sveglia se il report non c'e'
+    #[gpui::test]
+    async fn github_on_a_dormant_done_chat_opens_the_saved_report_or_wakes_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        write_git_origin(dir.path());
+        let (workspace, canvas, _fs, cx) = workspace_with_repo(cx, json!({})).await;
+        cx.update(|_, cx| superzed_done::init_test(cx, write_runner(), FakeRunner::new(), Some(dir.path().to_path_buf())));
+        let file: ProjectFile = serde_json::from_value(json!({
+            "version": crate::persistence::PROJECT_FILE_VERSION,
+            "nodes": [
+                {"id": 1, "kind": "kanban", "origin": [0.0, 0.0], "size": [100.0, 100.0], "title": "kanban"},
+                {"id": 2, "kind": "claude", "origin": [9.0, 9.0], "size": [640.0, 400.0], "title": "acme chat",
+                 "in_kanban": true, "data": {"session_id": SID, "phase": "done"}}
+            ]
+        }))
+        .unwrap();
+        canvas.update_in(cx, |c, window, cx| {
+            c.test_claude_pty = Some(super::super::tests::zsh_spec());
+            c.persist.as_mut().unwrap().loaded = false;
+            c.finish_load(LoadOutcome::Loaded(file), window, cx);
+        });
+        cx.run_until_parked();
+        let node = NodeId(2);
+        assert!(canvas.read_with(cx, |c, cx| c.is_dormant(node) && c.is_done_chat(node, cx)), "voce GitHub… nel menu");
+        superzed_done::write_report(dir.path(), &superzed_done::parse_report(REPORT_JSON, SID).unwrap()).unwrap();
+        canvas.update_in(cx, |c, window, cx| c.github_for_node(node, window, cx));
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |ws, cx| ws.active_modal::<DoneReviewModal>(cx).is_some()), "anteprima");
+        assert!(canvas.read_with(cx, |c, _| c.is_dormant(node)), "il report si legge senza svegliarla");
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        std::fs::remove_file(superzed_done::report_path(dir.path(), SID).unwrap()).unwrap();
+        canvas.update_in(cx, |c, window, cx| c.github_for_node(node, window, cx));
+        cx.run_until_parked();
+        assert!(canvas.read_with(cx, |c, _| !c.is_dormant(node) && c.terminals.contains_key(&node)), "svegliata");
+        close_all(&canvas, cx);
     }
 
     #[gpui::test]

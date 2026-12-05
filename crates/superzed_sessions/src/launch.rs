@@ -131,17 +131,23 @@ pub fn user_statusline(config_dir: &Path) -> Option<String> {
     v.pointer("/statusLine/command")?.as_str().map(str::to_string)
 }
 
-/// Il transcript `<config_dir>/projects/*/<id>.jsonl` esiste?
-pub fn transcript_exists(config_dir: &Path, session_id: &str) -> bool {
+/// Il transcript `<config_dir>/projects/*/<id>.jsonl`, se esiste.
+pub fn transcript_path(config_dir: &Path, session_id: &str) -> Option<PathBuf> {
     if session_id.is_empty() || !session_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return false;
+        return None;
     }
     let file = format!("{session_id}.jsonl");
     std::fs::read_dir(config_dir.join("projects"))
         .into_iter()
         .flatten()
         .flatten()
-        .any(|entry| entry.path().join(&file).is_file())
+        .map(|entry| entry.path().join(&file))
+        .find(|path| path.is_file())
+}
+
+/// Il transcript `<config_dir>/projects/*/<id>.jsonl` esiste?
+pub fn transcript_exists(config_dir: &Path, session_id: &str) -> bool {
+    transcript_path(config_dir, session_id).is_some()
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ pub mod launch;
 pub mod model;
 pub mod phase;
 pub mod store;
+pub mod transcript;
 pub mod ui;
 
 pub use model::{

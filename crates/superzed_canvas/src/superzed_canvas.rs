@@ -3,6 +3,7 @@ pub mod automation;
 pub mod automation_form;
 pub mod automations_node;
 pub mod canvas_view;
+pub mod dormant_chat;
 pub mod commit_close;
 pub mod done_review;
 pub mod kanban_layout;

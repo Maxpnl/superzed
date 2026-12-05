@@ -189,6 +189,11 @@ impl CanvasView {
             self.warn("Automation chats can't be handed off".to_string(), cx);
             return;
         }
+        if self.dormant.contains_key(&node) {
+            self.wake_chat(node, window, cx);
+            self.notice("The chat was paused: it is resuming, try again once it is ready".to_string(), cx);
+            return;
+        }
         let Some(current) = self.chat_session(node, cx).map(|s| s.account_id) else {
             self.warn("The chat hasn't started yet: nothing to hand off".to_string(), cx);
             return;

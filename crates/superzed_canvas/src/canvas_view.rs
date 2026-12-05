@@ -1,3 +1,4 @@
+use crate::dormant_chat::{DormantChatEvent, DormantChatNode, DormantChatView};
 use crate::kanban_layout;
 use crate::model::{CanvasModel, DockKind, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, NodeFrame, NodeId, NodeKind, idle_chats};
 use crate::node::NodeContent;
@@ -221,6 +222,11 @@ pub struct CanvasView {
     /// (`renumber_node` a fine caricamento), il biglietto no.
     starting_terminals: HashMap<NodeId, u64>,
     next_start_ticket: u64,
+    /// Chat claude salvate che non sono partite (`restore_node`); il nodo ha come contenuto
+    /// un `DormantChatNode`. Non sono nello `SessionStore`: `wake_chat` le avvia.
+    dormant: HashMap<NodeId, Entity<DormantChatView>>,
+    /// Biglietti di avvio da mettere a fuoco a PTY pronto (chat svegliate a mano).
+    focus_when_started: std::collections::HashSet<u64>,
     // superzed: il MultiWorkspace arriva dopo la creazione del workspace; l'aggancio si
     // ritenta finche' non c'e' (`ensure_multi_workspace_subscription`).
     mw_subscription: Option<Subscription>,
@@ -338,6 +344,8 @@ impl CanvasView {
             sessions: HashMap::default(),
             pending_sessions: HashMap::default(),
             starting_terminals: HashMap::default(),
+            dormant: HashMap::default(),
+            focus_when_started: Default::default(),
             next_start_ticket: 0,
             mw_subscription: None,
             save_after_load: false,
@@ -574,6 +582,7 @@ impl CanvasView {
             }
             self.node_subscriptions.remove(id);
             self.terminals.remove(id);
+            self.dormant.remove(id);
             self.pending_sessions.remove(id);
             self.starting_terminals.remove(id);
             if self.pending_zoom.get() == Some(*id) {
@@ -927,6 +936,7 @@ impl CanvasView {
                     // l'id attuale del nodo (puo' essere stato rinumerato); nessuno se il nodo
                     // e' stato chiuso mentre il PTY partiva
                     let id = canvas.starting_terminals.iter().find(|(_, t)| **t == ticket).map(|(id, _)| *id);
+                    let focus_when_ready = canvas.focus_when_started.remove(&ticket);
                     if let Some(id) = id {
                         canvas.starting_terminals.remove(&id);
                     }
@@ -1002,6 +1012,9 @@ impl CanvasView {
                                 );
                             }
                         }
+                        view.focus_handle(cx).focus(window, cx);
+                    }
+                    if focus_when_ready {
                         view.focus_handle(cx).focus(window, cx);
                     }
                     canvas.terminals.insert(id, (view.clone(), terminal.clone()));
@@ -1134,6 +1147,11 @@ impl CanvasView {
 
     /// Spostamento a mano della card del nodo.
     pub fn set_session_phase(&mut self, node: NodeId, phase: superzed_sessions::Phase, cx: &mut Context<Self>) {
+        if let Some(view) = self.dormant.get(&node) {
+            view.update(cx, |view, cx| view.set_phase(phase, cx));
+            self.schedule_save(cx);
+            return;
+        }
         if let (Some(key), Some(store)) =
             (self.session_key(node).map(str::to_string), superzed_sessions::SessionStore::global(cx))
         {
@@ -1160,6 +1178,7 @@ impl CanvasView {
         for id in ids {
             self.contents.remove(id);
             self.terminals.remove(id);
+            self.dormant.remove(id);
             self.node_subscriptions.remove(id);
             self.pending_sessions.remove(id);
             self.starting_terminals.remove(id);
@@ -1349,6 +1368,10 @@ impl CanvasView {
             .iter()
             .filter(|f| f.kind == NodeKind::Claude && f.in_kanban())
             .map(|f| {
+                // una chat addormentata sta nella colonna della fase salvata
+                if let Some(view) = self.dormant.get(&f.id) {
+                    return (f.id, view.read(cx).saved().phase);
+                }
                 let key = self.session_key(f.id).or_else(|| self.pending_sessions.get(&f.id).map(String::as_str));
                 let phase = key
                     .and_then(|k| store.and_then(|s| s.get(k)))
@@ -3230,6 +3253,9 @@ impl CanvasView {
         if let Some(key) = self.pending_sessions.remove(&old) {
             self.pending_sessions.insert(new, key);
         }
+        if let Some(view) = self.dormant.remove(&old) {
+            self.dormant.insert(new, view);
+        }
         if let Some(ticket) = self.starting_terminals.remove(&old) {
             self.starting_terminals.insert(new, ticket);
         }
@@ -3298,7 +3324,12 @@ impl CanvasView {
                     }
                 }
                 let kind = frame.kind;
-                self.open_terminal(kind, Some(frame), data, window, cx);
+                // le chat delle Automazioni sono lavoro di fondo: partono subito, le altre aspettano
+                if kind == NodeKind::Claude && frame.dock != Some(DockKind::Automations) {
+                    self.restore_dormant(frame, data, window, cx);
+                } else {
+                    self.open_terminal(kind, Some(frame), data, window, cx);
+                }
             }
             NodeKind::Source => {
                 let (connection, filter) = crate::source_node::panel_data(data);
@@ -3318,6 +3349,69 @@ impl CanvasView {
                 let node = crate::kanban_node::KanbanNode::new(cx.entity().downgrade(), cx);
                 self.insert_restored_node(frame, Box::new(node), cx);
             }
+        }
+    }
+
+    /// Config dir dell'account salvato di una chat, senza l'avviso di `account_for_restore`
+    /// (che spetta al risveglio): stessa scelta di `claude_spec_for`.
+    fn saved_config_dir(&self, account: Option<&str>, cx: &App) -> PathBuf {
+        let account = account
+            .filter(|id| *id != superzed_accounts::SYSTEM_ID)
+            .and_then(|id| superzed_accounts::AccountStore::global(cx)?.read(cx).account(id).cloned());
+        account.and_then(|account| account.config_dir).unwrap_or_else(|| {
+            superzed_sessions::SessionStore::global(cx)
+                .map(|store| store.read(cx).config_dir().to_path_buf())
+                .unwrap_or_else(|| superzed_sessions::launch::system_config_dir(util::paths::home_dir()))
+        })
+    }
+
+    /// Chat claude salvata che non parte: il nodo torna al suo posto con lo storico del
+    /// transcript, e claude parte con `wake_chat`.
+    fn restore_dormant(&mut self, frame: NodeFrame, data: &serde_json::Value, window: &mut Window, cx: &mut Context<Self>) {
+        let id = frame.id;
+        let account = superzed_sessions::SavedSession::from_data(data).account;
+        let config_dir = self.saved_config_dir(account.as_deref(), cx);
+        let view = cx.new(|cx| DormantChatView::new(data.clone(), config_dir, cx));
+        self.dormant.insert(id, view.clone());
+        self.watch_dormant(id, &view, window, cx);
+        self.insert_restored_node(frame, Box::new(DormantChatNode::new(view)), cx);
+        self.relayout_kanban(cx);
+    }
+
+    fn watch_dormant(&mut self, id: NodeId, view: &Entity<DormantChatView>, window: &mut Window, cx: &mut Context<Self>) {
+        let sub = cx.subscribe_in(view, window, |this, view, event: &DormantChatEvent, window, cx| match event {
+            DormantChatEvent::Wake => {
+                // l'id puo' essere cambiato dopo la sottoscrizione (`renumber_node`)
+                let node = this.dormant.iter().find(|(_, v)| v.entity_id() == view.entity_id()).map(|(id, _)| *id);
+                if let Some(node) = node {
+                    this.wake_chat(node, window, cx);
+                }
+            }
+        });
+        self.node_subscriptions.insert(id, sub);
+    }
+
+    pub fn is_dormant(&self, node: NodeId) -> bool {
+        self.dormant.contains_key(&node)
+    }
+
+    /// Sveglia una chat addormentata: fa quello che il restore faceva prima, cioe' lancia
+    /// claude con i dati salvati (`--resume` sull'account salvato, con l'avviso se non
+    /// esiste piu'). Il focus va al terminale quando e' pronto.
+    pub fn wake_chat(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(frame) = self.model.frame(node).cloned() else {
+            return;
+        };
+        let Some(view) = self.dormant.remove(&node) else {
+            return;
+        };
+        let data = view.read(cx).data().clone();
+        self.contents.remove(&node);
+        self.node_subscriptions.remove(&node);
+        self.open_terminal(NodeKind::Claude, Some(frame), &data, window, cx);
+        // il biglietto appena preso e' quello di questo avvio
+        if self.starting_terminals.get(&node) == Some(&self.next_start_ticket) {
+            self.focus_when_started.insert(self.next_start_ticket);
         }
     }
 
@@ -4605,6 +4699,7 @@ mod tests {
             c.finish_load(LoadOutcome::Loaded(file), window, cx);
         });
         cx.run_until_parked();
+        wake_all(&canvas, cx);
         cx.executor().advance_clock(SAVE_DEBOUNCE * 2);
         cx.run_until_parked();
         let text = fs.load(Path::new("/repo/.superzed/project.json")).await.expect("salvato dopo il load");
@@ -5502,6 +5597,17 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// Sveglia ogni chat addormentata: il restore non lancia piu' claude da solo.
+    pub(super) fn wake_all(canvas: &Entity<CanvasView>, cx: &mut VisualTestContext) {
+        let ids: Vec<NodeId> = canvas.read_with(cx, |c, _| c.dormant.keys().copied().collect());
+        canvas.update_in(cx, |c, window, cx| {
+            for id in ids {
+                c.wake_chat(id, window, cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+
     // Sottoprogetto 3: account finti a1..an (config dir in `dir`), sistema senza token.
     fn with_accounts(cx: &mut VisualTestContext, dir: &Path, quotas: &[(f32, f32)]) {
         cx.update(|_, cx| {
@@ -5585,10 +5691,146 @@ mod tests {
             c.finish_load(LoadOutcome::Loaded(file), window, cx);
         });
         cx.run_until_parked();
+        wake_all(&canvas, cx);
         let cmd = canvas.read_with(cx, |c, _| c.last_claude_command().unwrap().to_string());
         assert!(cmd.contains(&export_of(dir.path(), "a1")), "non lo scheduler (a2 ha piu' margine): {cmd}");
         assert!(cmd.contains("--resume 'abc'"), "transcript cercato nella config dir di a1: {cmd}");
         assert_eq!(canvas.read_with(cx, |c, cx| c.node_save_data(NodeId(12), cx))["account"], "a1");
+        close_all(&canvas, cx);
+    }
+
+    /// Canvas con un kanban e una chat salvata (account a1, fase Piano, transcript con due
+    /// messaggi) ripristinati dal file: la chat torna addormentata.
+    async fn restored_dormant_chat(
+        cx: &mut TestAppContext,
+        dir: &Path,
+    ) -> (Entity<CanvasView>, &'static mut VisualTestContext) {
+        let (_ws, canvas, _fs, cx) = workspace_with_repo(cx, json!({})).await;
+        with_accounts(cx, dir, &[(90., 90.), (10., 10.)]);
+        std::fs::create_dir_all(dir.join("cfg-a1/projects/-repo")).unwrap();
+        let lines = [
+            json!({"type": "user", "message": {"content": "hello from alice"}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "hi alice"}, {"type": "tool_use", "name": "Read"}]}}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(dir.join("cfg-a1/projects/-repo/abc.jsonl"), text).unwrap();
+        let file: ProjectFile = serde_json::from_value(json!({
+            "version": PROJECT_FILE_VERSION,
+            "nodes": [
+                {"id": 1, "kind": "kanban", "origin": [0.0, 0.0], "size": [100.0, 100.0], "title": "kanban"},
+                {"id": 2, "kind": "claude", "origin": [9.0, 9.0], "size": [640.0, 400.0], "title": "acme chat",
+                 "in_kanban": true, "data": {"session_id": "abc", "phase": "plan", "account": "a1", "opened_at": 100}}
+            ]
+        }))
+        .unwrap();
+        canvas.update_in(cx, |c, window, cx| {
+            c.test_claude_pty = Some(zsh_spec());
+            c.persist.as_mut().unwrap().loaded = false;
+            c.finish_load(LoadOutcome::Loaded(file), window, cx);
+        });
+        cx.run_until_parked();
+        (canvas, cx)
+    }
+
+    // Spec chat addormentate: il restore non lancia claude; la chat sta nella colonna della
+    // sua fase salvata, mostra lo storico, e si salva invariata.
+    #[gpui::test]
+    async fn a_restored_chat_is_dormant_with_its_history(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, cx) = restored_dormant_chat(cx, dir.path()).await;
+        canvas.read_with(cx, |c, cx| {
+            assert!(c.terminals.is_empty() && c.starting_terminals.is_empty(), "nessun processo");
+            assert!(c.last_claude_command().is_none(), "claude non e' stato lanciato");
+            assert!(c.is_dormant(NodeId(2)) && c.contents.contains_key(&NodeId(2)));
+            assert!(c.session_cards(cx).is_empty(), "non e' nello store");
+            let chat = c.model.frame(NodeId(2)).unwrap();
+            let size = kanban_layout::DEFAULT_CHAT_SIZE;
+            assert_eq!(chat.origin.x, 6. * kanban_layout::column_width(size) + kanban_layout::GAP, "colonna Piano");
+            assert_eq!(c.docked_chats(cx), vec![(NodeId(2), superzed_sessions::Phase::Plan)]);
+            assert_eq!(
+                c.node_save_data(NodeId(2), cx),
+                json!({"session_id": "abc", "phase": "plan", "account": "a1", "opened_at": 100}),
+                "dati salvati invariati"
+            );
+            let messages = c.dormant[&NodeId(2)].read(cx).messages().expect("transcript letto").to_vec();
+            let texts: Vec<_> = messages.iter().map(|m| m.text.as_str()).collect();
+            assert_eq!(texts, ["hello from alice", "hi alice", "Read"]);
+        });
+        redraw(cx);
+        assert!(cx.debug_bounds("superzed-dormant-history").is_some(), "storico disegnato");
+        canvas.update(cx, |c, cx| c.remove_nodes(&[NodeId(2)], cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn waking_a_dormant_chat_resumes_it_on_its_saved_account(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, cx) = restored_dormant_chat(cx, dir.path()).await;
+        let view = canvas.read_with(cx, |c, _| c.dormant[&NodeId(2)].clone());
+        view.update(cx, |_, cx| cx.emit(crate::dormant_chat::DormantChatEvent::Wake));
+        cx.run_until_parked();
+        canvas.read_with(cx, |c, cx| {
+            assert!(!c.is_dormant(NodeId(2)) && c.terminals.contains_key(&NodeId(2)), "terminale agganciato allo stesso nodo");
+            let cmd = c.last_claude_command().unwrap();
+            assert!(cmd.contains(&export_of(dir.path(), "a1")) && cmd.contains("--resume 'abc'"), "{cmd}");
+            assert_eq!(c.session_cards(cx).len(), 1, "ora e' nello store");
+            assert_eq!(c.docked_chats(cx), vec![(NodeId(2), superzed_sessions::Phase::Plan)]);
+            assert_eq!(c.node_save_data(NodeId(2), cx)["account"], "a1");
+            assert_eq!(c.model.frame(NodeId(2)).unwrap().title, "acme chat");
+        });
+        close_all(&canvas, cx);
+    }
+
+    #[gpui::test]
+    async fn a_dormant_chat_moves_between_columns_and_keeps_its_data(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, cx) = restored_dormant_chat(cx, dir.path()).await;
+        canvas.update(cx, |c, cx| c.move_docked(NodeId(2), true, cx));
+        canvas.read_with(cx, |c, cx| {
+            let phase = c.docked_chats(cx)[0].1;
+            assert_ne!(phase, superzed_sessions::Phase::Plan);
+            let data = c.node_save_data(NodeId(2), cx);
+            assert_eq!(data["phase"], serde_json::to_value(phase).unwrap());
+            assert_eq!((&data["session_id"], &data["account"], &data["opened_at"]), (&json!("abc"), &json!("a1"), &json!(100)));
+            assert!(c.terminals.is_empty());
+        });
+        canvas.update(cx, |c, cx| c.remove_nodes(&[NodeId(2)], cx));
+        cx.run_until_parked();
+        assert!(canvas.read_with(cx, |c, _| c.dormant.is_empty() && c.model.frame(NodeId(2)).is_none()), "chiudere non ha processi da terminare");
+    }
+
+    #[gpui::test]
+    async fn a_dormant_chat_without_a_transcript_shows_no_messages_and_switch_account_wakes_it(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (_ws, canvas, _fs, cx) = workspace_with_repo(cx, json!({})).await;
+        with_accounts(cx, dir.path(), &[(90., 90.), (10., 10.)]);
+        let file: ProjectFile = serde_json::from_value(json!({
+            "version": PROJECT_FILE_VERSION,
+            "nodes": [{"id": 5, "kind": "claude", "origin": [10.0, 10.0], "size": [500.0, 300.0], "title": "claude", "data": {"session_id": "gone"}}]
+        }))
+        .unwrap();
+        canvas.update_in(cx, |c, window, cx| {
+            c.test_claude_pty = Some(zsh_spec());
+            c.persist.as_mut().unwrap().loaded = false;
+            c.finish_load(LoadOutcome::Loaded(file), window, cx);
+        });
+        cx.run_until_parked();
+        canvas.read_with(cx, |c, cx| {
+            assert!(c.dormant[&NodeId(5)].read(cx).messages().is_some_and(|m| m.is_empty()));
+        });
+        redraw(cx);
+        canvas.update_in(cx, |c, window, cx| c.pick_handoff_account(NodeId(5), handoff::HandoffMode::Switch, window, cx));
+        cx.run_until_parked();
+        canvas.read_with(cx, |c, _| {
+            assert!(c.terminals.contains_key(&NodeId(5)) && !c.is_dormant(NodeId(5)), "svegliata");
+            assert!(c.last_notice().unwrap().contains("paused"));
+        });
         close_all(&canvas, cx);
     }
 
@@ -5612,6 +5854,8 @@ mod tests {
             c.finish_load(LoadOutcome::Loaded(file), window, cx);
         });
         cx.run_until_parked();
+        assert_eq!(canvas.read_with(cx, |c, _| c.last_warning.clone()), None, "l'avviso arriva al risveglio");
+        wake_all(&canvas, cx);
         let cmd = canvas.read_with(cx, |c, _| c.last_claude_command().unwrap().to_string());
         assert!(!cmd.contains("export CLAUDE_CONFIG_DIR"), "sistema: {cmd}");
         assert!(canvas.read_with(cx, |c, _| c.last_warning.clone()).unwrap().contains("sparito"));
@@ -5902,6 +6146,7 @@ mod tests {
             c.finish_load(LoadOutcome::Loaded(file), window, cx);
         });
         cx.run_until_parked();
+        wake_all(&canvas, cx);
         let cmd = canvas.read_with(cx, |c, _| c.last_claude_command().unwrap().to_string());
         assert!(!cmd.contains("export CLAUDE_CONFIG_DIR"), "sistema: {cmd}");
         assert_eq!(canvas.read_with(cx, |c, _| c.last_warning.clone()), None, "nessun avviso");
@@ -8107,6 +8352,7 @@ mod tests {
             assert_eq!(c.snapshot(cx).nodes.len(), 1);
         });
         cx.run_until_parked();
+        wake_all(&canvas, cx);
         canvas.read_with(cx, |c, _| assert!(c.terminal_content(NodeId(9)).is_some()));
         // un font_scale salvato si ignora: il font e' allo zoom del canvas
         let view = canvas.read_with(cx, |c, _| c.terminal_content(NodeId(9)).unwrap().view);
