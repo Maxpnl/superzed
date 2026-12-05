@@ -1,7 +1,7 @@
-//! Navigazione da tastiera tra le chat (cmd+frecce, cmd-alt-destra/sinistra).
+//! Navigazione da tastiera tra le chat (azioni FocusChat*, cmd-alt-destra/sinistra).
 //!
 //! Il canvas ha due aree: il kanban (chat agganciate: la colonna delle Automazioni e le
-//! colonne delle fasi) e i nodi liberi (tutto il resto tranne il kanban). Le frecce si
+//! colonne delle fasi) e i nodi liberi (tutto il resto tranne il kanban). Le azioni FocusChat* si
 //! muovono dentro l'area del nodo con il focus (o selezionato); cmd-alt-destra/sinistra
 //! cambiano area. Il kanban esiste anche senza chat se e' sul canvas (Task 14):
 //! entrandoci senza chat si atterra sul kanban.
@@ -532,6 +532,12 @@ pub(super) mod tests {
         redraw(cx);
     }
 
+    fn nav(cx: &mut VisualTestContext, action: impl gpui::Action) {
+        cx.dispatch_action(action);
+        cx.executor().advance_clock(Duration::from_millis(NAV_PAN_MS + 50));
+        redraw(cx);
+    }
+
     // due chat in Nuove, Brainstorm vuota, due in Spec
     async fn kanban_2_0_2(cx: &mut TestAppContext) -> (Entity<CanvasView>, Vec<NodeId>, &'static mut VisualTestContext) {
         let (canvas, _kanban, chats, cx) = kanban_with_claude_chats(4, cx).await;
@@ -547,28 +553,29 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    async fn cmd_down_in_a_kanban_chat_focuses_the_chat_below(cx: &mut TestAppContext) {
+    async fn focus_chat_down_in_a_kanban_chat_focuses_the_chat_below(cx: &mut TestAppContext) {
         let (canvas, chats, cx) = kanban_2_0_2(cx).await;
         focus_chat(&canvas, chats[0], cx);
-        keys(cx, "cmd-down");
+        nav(cx, superzed_actions::FocusChatDown);
         assert!(terminal_focused(&canvas, chats[1], cx), "focus nel terminale della chat sotto");
         assert_eq!(selected(&canvas, cx), vec![chats[1]]);
-        keys(cx, "cmd-down");
+        nav(cx, superzed_actions::FocusChatDown);
         assert!(terminal_focused(&canvas, chats[1], cx), "in fondo alla colonna: niente");
-        keys(cx, "cmd-up");
+        nav(cx, superzed_actions::FocusChatUp);
         assert!(terminal_focused(&canvas, chats[0], cx));
         close_all(&canvas, cx);
     }
 
     #[gpui::test]
-    async fn cmd_right_goes_to_the_nearest_chat_in_the_next_column(cx: &mut TestAppContext) {
+    async fn focus_chat_right_goes_to_the_nearest_chat_in_the_next_column(cx: &mut TestAppContext) {
         let (canvas, chats, cx) = kanban_2_0_2(cx).await;
         focus_chat(&canvas, chats[1], cx);
-        keys(cx, "cmd-right");
+        nav(cx, superzed_actions::FocusChatRight);
         assert!(terminal_focused(&canvas, chats[3], cx), "Brainstorm vuota saltata, seconda riga di Spec");
-        keys(cx, "cmd-right");
+        nav(cx, superzed_actions::FocusChatRight);
         assert!(terminal_focused(&canvas, chats[3], cx), "a destra solo colonne vuote: niente");
-        keys(cx, "cmd-up cmd-left");
+        nav(cx, superzed_actions::FocusChatUp);
+        nav(cx, superzed_actions::FocusChatLeft);
         assert!(terminal_focused(&canvas, chats[0], cx), "prima riga di Nuove");
         close_all(&canvas, cx);
     }
@@ -670,11 +677,11 @@ pub(super) mod tests {
         close_all(&canvas, cx);
     }
 
-    // Le Automazioni sono la prima colonna del kanban: cmd-sinistra dalla prima colonna di
-    // fase con chat ci arriva, cmd-destra torna indietro, e senza niente a fuoco si parte
+    // Le Automazioni sono la prima colonna del kanban: FocusChatLeft dalla prima colonna di
+    // fase con chat ci arriva, FocusChatRight torna indietro, e senza niente a fuoco si parte
     // comunque da una chat delle fasi.
     #[gpui::test]
-    async fn cmd_left_reaches_the_automations_column_and_cmd_right_comes_back(cx: &mut TestAppContext) {
+    async fn focus_chat_left_reaches_the_automations_column_and_right_comes_back(cx: &mut TestAppContext) {
         let (canvas, chats, cx) = kanban_2_0_2(cx).await;
         canvas.update_in(cx, |c, window, cx| {
             c.test_claude_pty = Some(zsh_spec());
@@ -687,12 +694,12 @@ pub(super) mod tests {
         cx.run_until_parked();
         let automation = canvas.read_with(cx, |c, _| *c.automations.keys().next().unwrap());
         focus_chat(&canvas, chats[0], cx);
-        keys(cx, "cmd-left");
+        nav(cx, superzed_actions::FocusChatLeft);
         assert!(terminal_focused(&canvas, automation, cx), "la colonna delle Automazioni e' a sinistra delle fasi");
         assert_eq!(selected(&canvas, cx), vec![automation]);
-        keys(cx, "cmd-left");
+        nav(cx, superzed_actions::FocusChatLeft);
         assert!(terminal_focused(&canvas, automation, cx), "prima colonna: niente");
-        keys(cx, "cmd-right");
+        nav(cx, superzed_actions::FocusChatRight);
         assert!(terminal_focused(&canvas, chats[0], cx), "di nuovo nella prima colonna di fase con chat");
         // nodi liberi assenti: il cambio area non ha dove andare
         keys(cx, "cmd-alt-right");
@@ -704,7 +711,7 @@ pub(super) mod tests {
             c.nav_last.clear();
         });
         redraw(cx);
-        keys(cx, "cmd-right");
+        nav(cx, superzed_actions::FocusChatRight);
         assert!(terminal_focused(&canvas, chats[0], cx), "la prima chat delle fasi");
         close_all(&canvas, cx);
     }
@@ -755,13 +762,13 @@ pub(super) mod tests {
         redraw(cx);
         // la vicina e' visibile: niente pan; nodo non terminale: selezionato, focus al canvas
         let before = canvas.read_with(cx, |c, _| c.viewport());
-        keys(cx, "cmd-right");
+        nav(cx, superzed_actions::FocusChatRight);
         assert_eq!(selected(&canvas, cx), vec![NodeId(3)]);
         let canvas_focus = canvas.read_with(cx, |c, _| c.focus_handle.clone());
         assert!(cx.update(|window, _| canvas_focus.is_focused(window)), "focus al canvas");
         assert_eq!(canvas.read_with(cx, |c, _| c.viewport()), before, "gia' visibile: la viewport non si muove");
         // fuori schermo: pan animato fino al centro, zoom invariato
-        cx.simulate_keystrokes("cmd-right");
+        cx.dispatch_action(superzed_actions::FocusChatRight);
         assert_eq!(selected(&canvas, cx), vec![NodeId(2)]);
         cx.executor().advance_clock(Duration::from_millis(NAV_PAN_MS + 50));
         redraw(cx);
@@ -769,7 +776,7 @@ pub(super) mod tests {
         assert_eq!(canvas.read_with(cx, |c, _| c.viewport().zoom), 0.8, "zoom invariato");
         // con reduce motion lo spostamento e' immediato
         cx.update(|_, cx| cx.set_reduce_motion(true));
-        cx.simulate_keystrokes("cmd-left");
+        cx.dispatch_action(superzed_actions::FocusChatLeft);
         assert_eq!(selected(&canvas, cx), vec![NodeId(3)]);
         assert!(centered(&canvas, NodeId(3), cx), "subito centrata, senza animazione");
     }
@@ -780,7 +787,7 @@ pub(super) mod tests {
     // avvia la navigazione verso il nodo 2 (fuori schermo): l'animazione di pan resta
     // pendente (nessun passo e' ancora girato, l'executor non e' stato fatto avanzare).
     fn start_pending_nav_pan(canvas: &Entity<CanvasView>, cx: &mut VisualTestContext) {
-        cx.simulate_keystrokes("cmd-right");
+        cx.dispatch_action(superzed_actions::FocusChatRight);
         assert_eq!(selected(canvas, cx), vec![NodeId(2)], "la navigazione e' partita verso il nodo fuori schermo");
     }
 

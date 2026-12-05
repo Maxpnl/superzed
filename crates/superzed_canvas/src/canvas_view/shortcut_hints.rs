@@ -184,10 +184,6 @@ fn catalog() -> Vec<(HintGroup, &'static str, bool, Box<dyn Action>)> {
     use superzed_actions as a;
     use HintGroup::*;
     let mut list: Vec<(HintGroup, &'static str, bool, Box<dyn Action>)> = vec![
-        (Navigate, "Chat above", true, Box::new(a::FocusChatUp)),
-        (Navigate, "Chat below", true, Box::new(a::FocusChatDown)),
-        (Navigate, "Chat on the left", true, Box::new(a::FocusChatLeft)),
-        (Navigate, "Chat on the right", true, Box::new(a::FocusChatRight)),
         (Navigate, "Focus canvas", false, Box::new(a::FocusCanvas)),
         (Navigate, "Focus editor", false, Box::new(a::FocusEditor)),
         (Areas, "Next area", false, Box::new(a::FocusNextArea)),

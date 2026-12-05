@@ -8429,17 +8429,13 @@ mod tests {
         }
     }
 
-    // superzed: cmd+frecce e cmd-alt-destra/sinistra navigano fra le chat con il focus in
-    // un terminale del canvas (anche agganciato al kanban), sul canvas e sui contenitori;
-    // coprono i binding del terminale. Nelle note restano quelli dell'editor.
+    // superzed: cmd-alt-destra/sinistra cambiano area con il focus in un terminale del
+    // canvas (anche agganciato al kanban), sul canvas e sui contenitori. Le cmd+frecce non
+    // sono di superzed: restano quelle del terminale e dell'editor.
     #[gpui::test]
     fn test_superzed_chat_navigation_keys(cx: &mut TestAppContext) {
         superzed_keymap_test(cx);
         let keys = [
-            ("cmd-up", "superzed::FocusChatUp"),
-            ("cmd-down", "superzed::FocusChatDown"),
-            ("cmd-left", "superzed::FocusChatLeft"),
-            ("cmd-right", "superzed::FocusChatRight"),
             ("cmd-alt-right", "superzed::FocusNextArea"),
             ("cmd-alt-left", "superzed::FocusPreviousArea"),
         ];
@@ -8455,10 +8451,14 @@ mod tests {
                 assert_eq!(superzed_resolve(cx, key, stack).as_deref(), Some(action), "{key} in {stack:?}");
             }
         }
-        // fuori dal canvas i terminali tengono i loro
-        let pane_terminal = ["Workspace", "Pane", "Terminal"];
-        assert_eq!(superzed_resolve(cx, "cmd-up", &pane_terminal).as_deref(), Some("terminal::ScrollPageUp"));
-        assert_eq!(superzed_resolve(cx, "cmd-right", &pane_terminal).as_deref(), Some("terminal::SendKeystroke"));
+        for terminal in [
+            &["Workspace", "Pane", "Terminal"][..],
+            &["Workspace", "Canvas", "Terminal"],
+            &["Workspace", "Canvas", "KanbanChat", "Terminal"],
+        ] {
+            assert_eq!(superzed_resolve(cx, "cmd-up", terminal).as_deref(), Some("terminal::ScrollPageUp"), "{terminal:?}");
+            assert_eq!(superzed_resolve(cx, "cmd-right", terminal).as_deref(), Some("terminal::SendKeystroke"), "{terminal:?}");
+        }
         let note = ["Workspace", "Canvas", "Editor"];
         assert_eq!(superzed_resolve(cx, "cmd-up", &note).as_deref(), Some("editor::MoveToBeginning"));
         assert_eq!(superzed_resolve(cx, "cmd-left", &note).as_deref(), Some("editor::MoveToBeginningOfLine"));
@@ -8484,8 +8484,7 @@ mod tests {
 
     // superzed: con il focus in uno dei tre pannelli della sidebar (Sessioni, Fonti,
     // Ricerca) cmd-alt-destra/sinistra risolvono comunque al cambio area (il
-    // gestore lato workspace inoltra al canvas del progetto attivo); cmd-frecce restano
-    // senza binding nuovo li' (nessun cambio di comportamento oltre al task).
+    // gestore lato workspace inoltra al canvas del progetto attivo).
     #[gpui::test]
     fn test_superzed_focus_area_keys_resolve_from_sidebar_panels(cx: &mut TestAppContext) {
         superzed_keymap_test(cx);
@@ -8505,8 +8504,6 @@ mod tests {
                 Some("superzed::FocusPreviousArea"),
                 "{stack:?}"
             );
-            let got = superzed_resolve(cx, "cmd-up", stack);
-            assert!(!got.as_deref().is_some_and(|a| a == "superzed::FocusChatUp"), "{stack:?}: {got:?}");
         }
     }
 

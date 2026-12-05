@@ -33,7 +33,7 @@ superzed puts every chat on a **canvas** next to your code. It **files them by p
 Every project tab gets its own zoomable canvas beside the editor. Claude chats, terminals, sticky notes, data panels and automations are all nodes you can drag, resize and group. Zoom out and each chat becomes a card that shows its title, its state and how long ago it last replied. Everything is saved in `.superzed/project.json` and comes back when you reopen the project, with every chat resumed.
 
 - **Project tabs** in the title bar, with colors and names. A bell appears on a tab when a chat inside it needs you.
-- `cmd-j` / `cmd-e` jump between the canvas and the editor, and `cmd-↑↓←→` move between chats.
+- `cmd-j` / `cmd-e` jump between the canvas and the editor.
 - **Golden chats** (`cmd-g`) get a star and stay pinned at the top of the Sessions list.
 
 ### A kanban that moves chats for you

@@ -1875,12 +1875,6 @@
       // superzed: sposta la chat con il focus su un altro account (fuori dal canvas
       // cmd-alt-h resta zed::HideOthers)
       "cmd-alt-h": "superzed::SwitchAccount",
-      // superzed: navigazione tra le chat (kanban, Automazioni, nodi liberi); nelle note
-      // (Editor, piu' profondo) cmd+frecce restano quelle dell'editor
-      "cmd-up": "superzed::FocusChatUp",
-      "cmd-down": "superzed::FocusChatDown",
-      "cmd-left": "superzed::FocusChatLeft",
-      "cmd-right": "superzed::FocusChatRight",
       // superzed: cmd-alt-destra/sinistra (non su/giu': vincono su
       // pane::ActivateNextItem/ActivatePreviousItem legati in "Pane", ma il canvas non e'
       // annidato li' quindi non c'e' collisione da risolvere)
@@ -1902,20 +1896,9 @@
       "cmd-0": "superzed::CanvasZoomReset",
     },
   },
-  // superzed: navigazione tra le chat con il focus sul kanban, sulle Automazioni o su un
-  // pannello fonte: cmd-up/down vincono su menu::SelectFirst/SelectLast (legati senza
-  // contesto, che altrimenti arrivano prima del contesto `Canvas`)
-  {
-    "context": "Kanban || SuperzedSourcePanel",
-    "bindings": {
-      "cmd-up": "superzed::FocusChatUp",
-      "cmd-down": "superzed::FocusChatDown",
-    },
-  },
   // superzed: cmd-alt-destra/sinistra cambiano area anche col focus in uno dei
   // pannelli della sidebar (Sessioni, Fonti, Notifiche, Ricerca): un gestore lato
-  // workspace (`superzed_canvas::init`) inoltra al canvas del progetto attivo. Le
-  // cmd-frecce restano quelle di sempre in questi pannelli (nessun binding nuovo).
+  // workspace (`superzed_canvas::init`) inoltra al canvas del progetto attivo.
   {
     "context": "SuperzedSessions || SuperzedSources || SuperzedSearch",
     "bindings": {
@@ -1970,12 +1953,6 @@
       "cmd--": "superzed::CanvasZoomOut",
       "cmd-0": "superzed::CanvasZoomReset",
       "cmd-alt-f": "superzed::ZoomToFocusedNode",
-      // superzed: navigazione tra le chat; coprono quelle del terminale (cmd-left/right
-      // inizio/fine riga, cmd-up/down pagina su/giu')
-      "cmd-up": "superzed::FocusChatUp",
-      "cmd-down": "superzed::FocusChatDown",
-      "cmd-left": "superzed::FocusChatLeft",
-      "cmd-right": "superzed::FocusChatRight",
       "cmd-alt-right": "superzed::FocusNextArea",
       "cmd-alt-left": "superzed::FocusPreviousArea",
       "ctrl-tab": "superzed::NextProjectTab",
