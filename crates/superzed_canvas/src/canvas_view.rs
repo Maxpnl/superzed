@@ -5792,27 +5792,36 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn a_click_on_a_paused_chat_wakes_it_but_a_drag_does_not(cx: &mut TestAppContext) {
+    async fn a_click_on_a_dormant_chat_wakes_it_but_a_drag_does_not(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         let (canvas, cx) = restored_dormant_chat(cx, dir.path()).await;
+        // la colonna Piano sta fuori dalla finestra: senza inquadrarla il clic non colpisce nulla
+        canvas.update(cx, |c, cx| c.zoom_to_node(NodeId(2), cx));
         redraw(cx);
         let bounds = cx.debug_bounds("superzed-dormant-history").expect("storico disegnato");
         let inside = bounds.center();
         let none = Modifiers::default();
         // trascinamento e rotellina non svegliano
+        cx.simulate_mouse_move(inside, None, none);
         cx.simulate_mouse_down(inside, MouseButton::Left, none);
         cx.simulate_mouse_move(inside + point(px(40.), px(0.)), MouseButton::Left, none);
         cx.simulate_mouse_up(inside + point(px(40.), px(0.)), MouseButton::Left, none);
         cx.simulate_event(scroll(f32::from(inside.x), f32::from(inside.y), -30., false));
         cx.run_until_parked();
         assert!(canvas.read_with(cx, |c, _| c.is_dormant(NodeId(2))), "trascinare o scorrere non sveglia");
-        // un clic fermo la sveglia
+        // la rotellina puo' aver spostato il canvas: il punto si rilegge dopo il ridisegno
+        canvas.update(cx, |c, cx| c.zoom_to_node(NodeId(2), cx));
+        redraw(cx);
+        let inside = cx.debug_bounds("superzed-dormant-history").expect("storico disegnato").center();
+        // un clic fermo la sveglia; il movimento prima aggiorna l'hit-test come col mouse vero
+        cx.simulate_mouse_move(inside, None, none);
         cx.simulate_mouse_down(inside, MouseButton::Left, none);
         cx.simulate_mouse_up(inside, MouseButton::Left, none);
         cx.run_until_parked();
         canvas.read_with(cx, |c, _| {
-            assert!(!c.is_dormant(NodeId(2)) && c.terminals.contains_key(&NodeId(2)), "il clic avvia claude");
+            assert!(!c.is_dormant(NodeId(2)), "il clic sveglia la chat");
+            assert!(c.terminals.contains_key(&NodeId(2)), "il clic avvia claude");
         });
         close_all(&canvas, cx);
     }

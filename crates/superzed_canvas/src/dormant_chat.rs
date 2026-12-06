@@ -72,6 +72,10 @@ pub struct DormantChatView {
     entries: Vec<Entry>,
     /// Dove e' stato premuto il tasto sinistro: il rilascio decide se era un clic.
     press: Option<Point<Pixels>>,
+    /// Storico agganciato in fondo finche' l'utente non scorre: il Markdown si analizza in
+    /// background e il contenuto cresce dopo il primo layout.
+    pinned: bool,
+    _markdown_watch: Vec<gpui::Subscription>,
     title: Option<String>,
     modified: Option<SystemTime>,
     scroll: ScrollHandle,
@@ -107,6 +111,20 @@ impl DormantChatView {
                     })
                     .collect();
                 this.messages = Some(info.messages);
+                this._markdown_watch = this
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Entry::Assistant(markdown) => Some(cx.observe(markdown, |this, markdown, cx| {
+                            // a parsing finito il contenuto e' cresciuto: riapplica il fondo
+                            if this.pinned && !markdown.read(cx).is_parsing() {
+                                this.scroll.scroll_to_bottom();
+                                cx.notify();
+                            }
+                        })),
+                        _ => None,
+                    })
+                    .collect();
                 this.title = info.title;
                 this.modified = info.modified;
                 // il layout del contenuto nuovo arriva al prossimo disegno: il flag si applica li'
@@ -116,7 +134,7 @@ impl DormantChatView {
             })
             .ok();
         });
-        Self { focus: cx.focus_handle(), data, saved, messages: None, entries: Vec::new(), press: None, title: None, modified: None, scroll: ScrollHandle::new(), zoom: 1., _load: load }
+        Self { focus: cx.focus_handle(), data, saved, messages: None, entries: Vec::new(), press: None, pinned: true, _markdown_watch: Vec::new(), title: None, modified: None, scroll: ScrollHandle::new(), zoom: 1., _load: load }
     }
 
     pub fn data(&self) -> &serde_json::Value {
@@ -251,6 +269,7 @@ impl Render for DormantChatView {
                         .size_full()
                         .track_scroll(&self.scroll)
                         .overflow_y_scroll()
+                        .on_scroll_wheel(cx.listener(|this, _, _, _| this.pinned = false))
                         .px_4()
                         .py_3()
                         .gap_4()
