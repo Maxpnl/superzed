@@ -44,7 +44,7 @@ pub fn recent_chats(
         .filter_map(|(id, modified)| Some((*id, (*modified)?)))
         .filter(|(_, modified)| now.duration_since(*modified).is_ok_and(|age| age <= max_age) || *modified > now)
         .collect();
-    recent.sort_by(|a, b| b.1.cmp(&a.1));
+    recent.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
     recent.into_iter().take(max).map(|(id, _)| id).collect()
 }
 
