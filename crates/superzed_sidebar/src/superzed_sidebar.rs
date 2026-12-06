@@ -513,7 +513,7 @@ mod tests {
     async fn clicking_a_paused_chat_in_an_unopened_tab_focuses_it(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let config = tempfile::tempdir().unwrap();
-        let transcripts = config.path().join("projects/-b");
+        let transcripts = config.path().join("projects/-a");
         std::fs::create_dir_all(&transcripts).unwrap();
         let line = json!({"type": "user", "message": {"content": "hello from alice"}});
         std::fs::write(transcripts.join("alice-session.jsonl"), format!("{line}\n")).unwrap();
@@ -529,9 +529,9 @@ mod tests {
             crate::init(cx);
         });
         let fs = fs::FakeFs::new(cx.executor());
-        fs.insert_tree("/a", json!({ "f.txt": "" })).await;
+        fs.insert_tree("/b", json!({ "f.txt": "" })).await;
         fs.insert_tree(
-            "/b",
+            "/a",
             json!({
                 "f.txt": "",
                 ".superzed": {"project.json": json!({
@@ -550,6 +550,8 @@ mod tests {
         mw.update_in(cx, |mw, window, cx| {
             mw.test_add_workspace(pb, window, cx);
         });
+        // /a (la chat) e' il workspace iniziale e il caricamento non e' finito: /b diventa
+        // attivo prima, quindi la tab di /a non e' mai stata aperta
         cx.run_until_parked();
         let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
         let other = mw.read_with(cx, |mw, _| mw.workspaces().find(|w| **w != active).cloned().unwrap());
