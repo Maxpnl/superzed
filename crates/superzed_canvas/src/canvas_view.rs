@@ -5818,6 +5818,8 @@ mod tests {
         let file = nine_saved_chats(dir.path());
         canvas.update_in(cx, |c, window, cx| {
             c.test_claude_pty = Some(zsh_spec());
+            // il primo caricamento (senza file) ha gia' consumato il «una volta»: si ricomincia
+            c.started_recent = false;
             c.persist.as_mut().unwrap().loaded = false;
             c.finish_load(LoadOutcome::Loaded(file), window, cx);
         });
