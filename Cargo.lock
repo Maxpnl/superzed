@@ -17680,6 +17680,7 @@ dependencies = [
  "http_client",
  "libc",
  "log",
+ "markdown",
  "menu",
  "paths",
  "project",

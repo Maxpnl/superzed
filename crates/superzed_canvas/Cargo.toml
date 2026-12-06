@@ -20,6 +20,8 @@ futures.workspace = true
 gpui.workspace = true
 libc.workspace = true
 log.workspace = true
+# superzed: risposte di claude formattate nello storico delle chat ferme
+markdown.workspace = true
 # superzed: menu::Confirm / menu::Cancel per il prompt di testo
 menu.workspace = true
 paths.workspace = true
