@@ -28,6 +28,7 @@ use workspace::{Toast, Workspace, notifications::NotificationId, superzed_layout
 /// Chat ferme che partono alla prima apertura della tab di un progetto.
 pub const STARTUP_CHATS: usize = 6;
 /// Una chat senza attivita' da piu' di cosi' non parte da sola.
+const SLEEP_CHECK: Duration = Duration::from_secs(10 * 60);
 pub const IDLE_LIMIT: Duration = Duration::from_secs(48 * 60 * 60);
 
 /// Le chat da avviare: al massimo `max`, dalla piu' recente, escluse quelle ferme da piu' di
@@ -305,6 +306,11 @@ pub struct CanvasView {
     last_attention: superzed_sessions::Attention,
     /// Tick delle automazioni (ogni `automation::TICK`).
     _automation_ticker: Task<()>,
+    /// Controllo delle chat vive inattive da `IDLE_LIMIT` (ogni `SLEEP_CHECK`).
+    _idle_sleeper: Task<()>,
+    /// Solo test: anticipo dell'orologio visto da `sleep_idle_chats`.
+    #[cfg(test)]
+    test_clock_skew: Duration,
     /// Misure (dal rem) dell'ultimo layout del kanban: se al disegno il rem e' cambiato
     /// senza passare dalle impostazioni (cmd-+ non salvato) si rifa' il layout.
     layout_metrics: Option<kanban_layout::Metrics>,
@@ -399,6 +405,9 @@ impl CanvasView {
             next_claude_account: None,
             last_attention: superzed_sessions::Attention::None,
             _automation_ticker: Task::ready(()),
+            _idle_sleeper: Task::ready(()),
+            #[cfg(test)]
+            test_clock_skew: Duration::ZERO,
             nav_last: HashMap::default(),
             nav_pan: Task::ready(()),
             shortcut_hints: Default::default(),
@@ -414,6 +423,12 @@ impl CanvasView {
         this._automation_ticker = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(crate::automation::TICK).await;
             if this.update(cx, |c, cx| c.automation_tick(cx)).is_err() {
+                break;
+            }
+        });
+        this._idle_sleeper = cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(SLEEP_CHECK).await;
+            if this.update_in(cx, |c, window, cx| c.sleep_idle_chats(window, cx)).is_err() {
                 break;
             }
         });
@@ -3466,6 +3481,77 @@ impl CanvasView {
         }
     }
 
+    /// Ferma una chat viva: chiude claude e al suo posto mette la vista ferma, nella stessa
+    /// colonna e con gli stessi dati salvati. Non e' una chiusura: il nodo resta.
+    pub fn sleep_chat(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(frame) = self.model.frame(node).cloned() else {
+            return;
+        };
+        let data = self.node_save_data(node, cx);
+        if data.is_null() {
+            return;
+        }
+        // prima della chiusura del PTY: l'uscita del terminale rimuoverebbe il nodo
+        self.node_subscriptions.remove(&node);
+        self.drop_sessions(&[node], cx);
+        if let Some(content) = self.contents.remove(&node) {
+            content.on_close(cx);
+        }
+        self.terminals.remove(&node);
+        self.pending_sessions.remove(&node);
+        self.starting_terminals.remove(&node);
+        self.chat_titles.remove(&node);
+        self.restore_dormant(frame, &data, window, cx);
+        self.schedule_save(cx);
+    }
+
+    /// Ferma le chat vive che nessuno tocca da `IDLE_LIMIT` e non hanno niente in corso.
+    pub fn sleep_idle_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = superzed_sessions::SessionStore::global(cx) else {
+            return;
+        };
+        let real_now = SystemTime::now();
+        #[cfg(test)]
+        let now = real_now + self.test_clock_skew;
+        #[cfg(not(test))]
+        let now = real_now;
+        let mut sleepy = Vec::new();
+        for (node, session) in &self.sessions {
+            let node = *node;
+            let skipped = self.automations.contains_key(&node)
+                || self.handoffs.contains_key(&node)
+                || self.pending_switches.contains_key(&node)
+                || self.commit_closes.contains_key(&node)
+                || self.done_stage(node).is_some()
+                || self.contents.get(&node).is_none_or(|c| c.focus_handle(cx).contains_focused(window, cx));
+            if skipped || store.read(cx).focused_key() == Some(session.key.as_str()) {
+                continue;
+            }
+            let Some(live) = store.read(cx).get(&session.key) else {
+                continue;
+            };
+            let from_state = real_now.checked_sub(live.state_changed_at.elapsed()).unwrap_or(SystemTime::UNIX_EPOCH);
+            // senza hook per due giorni lo stato e' vecchio: il transcript (solo metadati) lo conferma
+            if !superzed_sessions::idle_for_sleep(live, from_state, now, IDLE_LIMIT) {
+                continue;
+            }
+            let account = Some(live.account_id.as_str()).filter(|id| *id != superzed_sessions::SYSTEM_ACCOUNT);
+            let config_dir = self.saved_config_dir(account, cx);
+            let modified = live
+                .session_id
+                .as_deref()
+                .and_then(|id| superzed_sessions::launch::transcript_path(&config_dir, id))
+                .and_then(|path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok());
+            let last_activity = modified.map_or(from_state, |modified| modified.max(from_state));
+            if superzed_sessions::idle_for_sleep(live, last_activity, now, IDLE_LIMIT) {
+                sleepy.push(node);
+            }
+        }
+        for node in sleepy {
+            self.sleep_chat(node, window, cx);
+        }
+    }
+
     /// Sveglia una chat addormentata: fa quello che il restore faceva prima, cioe' lancia
     /// claude con i dati salvati (`--resume` sull'account salvato, con l'avviso se non
     /// esiste piu'). Con `focus` il focus va al terminale quando e' pronto.
@@ -6012,6 +6098,89 @@ mod tests {
         canvas.update(cx, |c, cx| c.remove_nodes(&[NodeId(2)], cx));
         cx.run_until_parked();
         assert!(canvas.read_with(cx, |c, _| c.chat_titles.is_empty()));
+    }
+
+    /// Chat viva (account a1, fase Piano, transcript di 72 h fa) con la sessione `Idle` nello
+    /// store, e l'orologio avanzato di 49 h: lo stato, che si misura in `Instant`, risulta
+    /// fermo da allora.
+    async fn live_idle_chat(
+        cx: &mut TestAppContext,
+        dir: &Path,
+    ) -> (Entity<CanvasView>, &'static mut VisualTestContext, String) {
+        let (canvas, cx) = restored_dormant_chat(cx, dir).await;
+        canvas.update_in(cx, |c, window, cx| c.wake_chat(NodeId(2), false, window, cx));
+        cx.run_until_parked();
+        let key = canvas.read_with(cx, |c, _| c.sessions[&NodeId(2)].key.clone());
+        store(cx).update(cx, |s, cx| s.apply(hook(&key, json!({"hook_event_name": "SessionStart"})), cx));
+        canvas.update(cx, |c, _| c.test_clock_skew = Duration::from_secs(49 * 3600));
+        (canvas, cx, key)
+    }
+
+    #[gpui::test]
+    async fn an_idle_chat_is_paused_after_48_hours(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, cx, key) = live_idle_chat(cx, dir.path()).await;
+        assert_eq!(store(cx).read_with(cx, |s, _| s.get(&key).unwrap().state.clone()), superzed_sessions::SessionState::Idle);
+        let before = canvas.read_with(cx, |c, _| c.model.frame(NodeId(2)).unwrap().clone());
+        canvas.update_in(cx, |c, window, cx| c.sleep_idle_chats(window, cx));
+        cx.run_until_parked();
+        canvas.read_with(cx, |c, cx| {
+            assert!(c.is_dormant(NodeId(2)), "ferma");
+            assert!(c.terminals.is_empty() && c.starting_terminals.is_empty() && c.sessions.is_empty());
+            assert!(c.chat_titles.is_empty());
+            let frame = c.model.frame(NodeId(2)).expect("il nodo non e' stato rimosso");
+            assert_eq!(frame.origin.x, before.origin.x, "stessa colonna");
+            assert_eq!(frame.title, "acme chat");
+            assert_eq!(c.docked_chats(cx), vec![(NodeId(2), superzed_sessions::Phase::Plan)]);
+            let data = c.node_save_data(NodeId(2), cx);
+            assert_eq!(data["session_id"], "abc");
+            assert_eq!(data["phase"], "plan");
+            assert_eq!(data["account"], "a1");
+        });
+        assert!(store(cx).read_with(cx, |s, _| s.get(&key).is_none()), "fuori dallo store");
+        canvas.update(cx, |c, cx| c.remove_nodes(&[NodeId(2)], cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn a_chat_with_a_running_subagent_is_not_paused(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, cx, key) = live_idle_chat(cx, dir.path()).await;
+        store(cx).update(cx, |s, cx| {
+            s.apply(hook(&key, json!({"hook_event_name": "SubagentStart", "agent_id": "alice-1"})), cx)
+        });
+        assert!(store(cx).read_with(cx, |s, _| !s.get(&key).unwrap().active_subagents.is_empty()));
+        canvas.update_in(cx, |c, window, cx| c.sleep_idle_chats(window, cx));
+        cx.run_until_parked();
+        assert!(canvas.read_with(cx, |c, _| !c.is_dormant(NodeId(2)) && c.terminals.contains_key(&NodeId(2))));
+        close_all(&canvas, cx);
+    }
+
+    #[gpui::test]
+    async fn the_focused_chat_is_not_paused(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, cx, key) = live_idle_chat(cx, dir.path()).await;
+        canvas.update_in(cx, |c, window, cx| c.focus_node(NodeId(2), window, cx));
+        store(cx).update(cx, |s, cx| s.set_focused(Some(key.clone()), cx));
+        canvas.update_in(cx, |c, window, cx| c.sleep_idle_chats(window, cx));
+        cx.run_until_parked();
+        assert!(canvas.read_with(cx, |c, _| !c.is_dormant(NodeId(2)) && c.terminals.contains_key(&NodeId(2))));
+        close_all(&canvas, cx);
+    }
+
+    #[gpui::test]
+    async fn a_chat_idle_for_less_than_48_hours_is_not_paused(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, cx, _key) = live_idle_chat(cx, dir.path()).await;
+        canvas.update(cx, |c, _| c.test_clock_skew = Duration::from_secs(47 * 3600));
+        canvas.update_in(cx, |c, window, cx| c.sleep_idle_chats(window, cx));
+        cx.run_until_parked();
+        assert!(canvas.read_with(cx, |c, _| !c.is_dormant(NodeId(2))));
+        close_all(&canvas, cx);
     }
 
     #[gpui::test]

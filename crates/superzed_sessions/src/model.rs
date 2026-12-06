@@ -147,6 +147,23 @@ pub fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Chat viva da fermare per inattivita': ferma (`Idle`/`Done`) da almeno `limit`, senza
+/// lavoro in background, subagent o cron/wakeup non scaduti. Gli altri stati (compresi
+/// `Failed` e `Ended`) non si toccano: l'utente deve ancora vederli.
+pub fn idle_for_sleep(session: &Session, last_activity: std::time::SystemTime, now: std::time::SystemTime, limit: std::time::Duration) -> bool {
+    if !matches!(session.state, SessionState::Idle | SessionState::Done) {
+        return false;
+    }
+    if session.background_tasks > 0 || !session.active_subagents.is_empty() {
+        return false;
+    }
+    let now_ms = now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    if session.scheduled.iter().any(|task| task.expires_ms > now_ms) {
+        return false;
+    }
+    now.duration_since(last_activity).is_ok_and(|idle| idle >= limit)
+}
+
 impl Session {
     pub fn set_state(&mut self, state: SessionState) {
         if self.state != state {
@@ -487,6 +504,38 @@ mod tests {
             apply_hook(&mut s, &fx(n), false);
         }
         s
+    }
+
+    #[test]
+    fn idle_for_sleep_needs_a_quiet_idle_or_done_chat() {
+        use std::time::{Duration, SystemTime};
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        let limit = hours(48);
+        let now = SystemTime::now();
+        let quiet = |state: SessionState| {
+            let mut s = session();
+            s.state = state;
+            s
+        };
+        let check = |s: &Session, age: u64| idle_for_sleep(s, now - hours(age), now, limit);
+        assert!(check(&quiet(SessionState::Idle), 49));
+        assert!(check(&quiet(SessionState::Done), 49));
+        assert!(!check(&quiet(SessionState::Idle), 47));
+        for state in [SessionState::Working, SessionState::NeedsInput(InputKind::Question), SessionState::Starting] {
+            assert!(!check(&quiet(state), 49));
+        }
+        let mut busy = quiet(SessionState::Idle);
+        busy.background_tasks = 1;
+        assert!(!check(&busy, 49));
+        let mut subagent = quiet(SessionState::Idle);
+        subagent.active_subagents.insert("a1".into());
+        assert!(!check(&subagent, 49));
+        let now_ms = now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let mut cron = quiet(SessionState::Idle);
+        cron.scheduled.push(ScheduledTask { id: "c1".into(), next_fire_ms: None, expires_ms: now_ms + 60_000 });
+        assert!(!check(&cron, 49), "cron non scaduto");
+        cron.scheduled[0].expires_ms = now_ms - 1;
+        assert!(check(&cron, 49), "cron scaduto non conta");
     }
 
     #[test]
