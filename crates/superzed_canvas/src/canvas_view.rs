@@ -225,6 +225,9 @@ pub struct CanvasView {
     /// Chat claude salvate che non sono partite (`restore_node`); il nodo ha come contenuto
     /// un `DormantChatNode`. Non sono nello `SessionStore`: `wake_chat` le avvia.
     dormant: HashMap<NodeId, Entity<DormantChatView>>,
+    /// Titolo dal transcript di una chat svegliata, finche' il terminale non ne annuncia uno
+    /// (altrimenti la card tornerebbe a «claude» per qualche secondo).
+    chat_titles: HashMap<NodeId, String>,
     /// Biglietti di avvio da mettere a fuoco a PTY pronto (chat svegliate a mano).
     focus_when_started: std::collections::HashSet<u64>,
     // superzed: il MultiWorkspace arriva dopo la creazione del workspace; l'aggancio si
@@ -345,6 +348,7 @@ impl CanvasView {
             pending_sessions: HashMap::default(),
             starting_terminals: HashMap::default(),
             dormant: HashMap::default(),
+            chat_titles: HashMap::default(),
             focus_when_started: Default::default(),
             next_start_ticket: 0,
             mw_subscription: None,
@@ -583,6 +587,7 @@ impl CanvasView {
             self.node_subscriptions.remove(id);
             self.terminals.remove(id);
             self.dormant.remove(id);
+            self.chat_titles.remove(id);
             self.pending_sessions.remove(id);
             self.starting_terminals.remove(id);
             if self.pending_zoom.get() == Some(*id) {
@@ -1179,6 +1184,7 @@ impl CanvasView {
             self.contents.remove(id);
             self.terminals.remove(id);
             self.dormant.remove(id);
+            self.chat_titles.remove(id);
             self.node_subscriptions.remove(id);
             self.pending_sessions.remove(id);
             self.starting_terminals.remove(id);
@@ -1769,12 +1775,18 @@ impl CanvasView {
     /// Titolo mostrato: per un nodo claude mai rinominato, quello che claude da' al
     /// terminale; altrimenti il titolo del nodo.
     pub fn node_title(&self, frame: &NodeFrame, cx: &App) -> String {
-        if frame.kind == NodeKind::Claude
-            && frame.title == "claude"
-            && let Some((_, terminal)) = self.terminals.get(&frame.id)
-            && let Some(title) = terminal_node::claude_title(&terminal.read(cx).breadcrumb_text)
-        {
-            return title;
+        if frame.kind == NodeKind::Claude && frame.title == "claude" {
+            if let Some((_, terminal)) = self.terminals.get(&frame.id)
+                && let Some(title) = terminal_node::claude_title(&terminal.read(cx).breadcrumb_text)
+            {
+                return title;
+            }
+            if let Some(title) = self.dormant.get(&frame.id).and_then(|view| view.read(cx).title()) {
+                return title.to_string();
+            }
+            if let Some(title) = self.chat_titles.get(&frame.id) {
+                return title.clone();
+            }
         }
         legacy_title(frame.kind, &frame.title).to_string()
     }
@@ -3256,6 +3268,9 @@ impl CanvasView {
         if let Some(view) = self.dormant.remove(&old) {
             self.dormant.insert(new, view);
         }
+        if let Some(title) = self.chat_titles.remove(&old) {
+            self.chat_titles.insert(new, title);
+        }
         if let Some(ticket) = self.starting_terminals.remove(&old) {
             self.starting_terminals.insert(new, ticket);
         }
@@ -3387,6 +3402,7 @@ impl CanvasView {
                     this.wake_chat(node, window, cx);
                 }
             }
+            DormantChatEvent::Loaded => cx.notify(),
         });
         self.node_subscriptions.insert(id, sub);
     }
@@ -3406,6 +3422,9 @@ impl CanvasView {
             return;
         };
         let data = view.read(cx).data().clone();
+        if let Some(title) = view.read(cx).title() {
+            self.chat_titles.insert(node, title.to_string());
+        }
         self.contents.remove(&node);
         self.node_subscriptions.remove(&node);
         self.open_terminal(NodeKind::Claude, Some(frame), &data, window, cx);
@@ -5705,10 +5724,19 @@ mod tests {
         cx: &mut TestAppContext,
         dir: &Path,
     ) -> (Entity<CanvasView>, &'static mut VisualTestContext) {
+        restored_dormant_chat_titled(cx, dir, "acme chat").await
+    }
+
+    async fn restored_dormant_chat_titled(
+        cx: &mut TestAppContext,
+        dir: &Path,
+        node_title: &str,
+    ) -> (Entity<CanvasView>, &'static mut VisualTestContext) {
         let (_ws, canvas, _fs, cx) = workspace_with_repo(cx, json!({})).await;
         with_accounts(cx, dir, &[(90., 90.), (10., 10.)]);
         std::fs::create_dir_all(dir.join("cfg-a1/projects/-repo")).unwrap();
         let lines = [
+            json!({"type": "ai-title", "aiTitle": "acme import", "sessionId": "abc"}),
             json!({"type": "user", "message": {"content": "hello from alice"}}),
             json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "hi alice"}, {"type": "tool_use", "name": "Read"}]}}),
         ];
@@ -5718,7 +5746,7 @@ mod tests {
             "version": PROJECT_FILE_VERSION,
             "nodes": [
                 {"id": 1, "kind": "kanban", "origin": [0.0, 0.0], "size": [100.0, 100.0], "title": "kanban"},
-                {"id": 2, "kind": "claude", "origin": [9.0, 9.0], "size": [640.0, 400.0], "title": "acme chat",
+                {"id": 2, "kind": "claude", "origin": [9.0, 9.0], "size": [640.0, 400.0], "title": node_title,
                  "in_kanban": true, "data": {"session_id": "abc", "phase": "plan", "account": "a1", "opened_at": 100}}
             ]
         }))
@@ -5759,6 +5787,42 @@ mod tests {
         });
         redraw(cx);
         assert!(cx.debug_bounds("superzed-dormant-history").is_some(), "storico disegnato");
+        canvas.update(cx, |c, cx| c.remove_nodes(&[NodeId(2)], cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn a_dormant_chat_shows_its_transcript_title(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, cx) = restored_dormant_chat_titled(cx, dir.path(), "claude").await;
+        let title = |c: &CanvasView, cx: &App| {
+            c.terminal_nodes(cx).into_iter().find(|(id, _)| *id == NodeId(2)).map(|(_, title)| title)
+        };
+        canvas.read_with(cx, |c, cx| {
+            assert_eq!(title(c, cx).as_deref(), Some("acme import"));
+            let view = c.dormant[&NodeId(2)].read(cx);
+            assert!(view.is_loaded() && view.modified().is_some());
+        });
+        canvas.update_in(cx, |c, window, cx| c.wake_chat(NodeId(2), window, cx));
+        canvas.read_with(cx, |c, cx| {
+            assert!(!c.is_dormant(NodeId(2)));
+            assert_eq!(title(c, cx).as_deref(), Some("acme import"), "il titolo resta dopo il risveglio");
+        });
+        canvas.update(cx, |c, cx| c.remove_nodes(&[NodeId(2)], cx));
+        cx.run_until_parked();
+        assert!(canvas.read_with(cx, |c, _| c.chat_titles.is_empty()));
+    }
+
+    #[gpui::test]
+    async fn a_renamed_dormant_chat_keeps_its_own_title(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (canvas, cx) = restored_dormant_chat_titled(cx, dir.path(), "mine").await;
+        canvas.read_with(cx, |c, cx| {
+            let titles = c.terminal_nodes(cx);
+            assert_eq!(titles.iter().find(|(id, _)| *id == NodeId(2)).map(|(_, t)| t.as_str()), Some("mine"));
+        });
         canvas.update(cx, |c, cx| c.remove_nodes(&[NodeId(2)], cx));
         cx.run_until_parked();
     }

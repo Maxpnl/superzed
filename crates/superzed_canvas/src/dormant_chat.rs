@@ -6,11 +6,11 @@ use gpui::{
     AnyView, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     Render, ScrollHandle, SharedString, Task, Window, div,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, time::SystemTime};
 use superzed_sessions::{
     SavedSession,
     launch::transcript_path,
-    transcript::{Role, TranscriptMessage, load_transcript},
+    transcript::{Role, TranscriptMessage, load_transcript_info},
 };
 use ui::{Button, ButtonStyle, Label, LabelSize, prelude::*, utils::WithRemSize};
 
@@ -18,6 +18,8 @@ use ui::{Button, ButtonStyle, Label, LabelSize, prelude::*, utils::WithRemSize};
 pub enum DormantChatEvent {
     /// Resume o Invio: il canvas avvia claude.
     Wake,
+    /// Lettura del transcript finita (anche se non c'e'): titolo e data sono disponibili.
+    Loaded,
 }
 
 pub struct DormantChatView {
@@ -27,6 +29,8 @@ pub struct DormantChatView {
     saved: SavedSession,
     /// `None` finche' il transcript si legge in background.
     messages: Option<Vec<TranscriptMessage>>,
+    title: Option<String>,
+    modified: Option<SystemTime>,
     scroll: ScrollHandle,
     zoom: f32,
     _load: Task<()>,
@@ -40,23 +44,26 @@ impl DormantChatView {
         let saved = SavedSession::from_data(&data);
         let session_id = saved.session_id.clone();
         let load = cx.spawn(async move |this, cx| {
-            let messages = cx
+            let info = cx
                 .background_spawn(async move {
                     session_id
                         .and_then(|id| transcript_path(&config_dir, &id))
-                        .map(|path| load_transcript(&path))
+                        .map(|path| load_transcript_info(&path))
                         .unwrap_or_default()
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.messages = Some(messages);
+                this.messages = Some(info.messages);
+                this.title = info.title;
+                this.modified = info.modified;
                 // il layout del contenuto nuovo arriva al prossimo disegno: il flag si applica li'
                 this.scroll.scroll_to_bottom();
+                cx.emit(DormantChatEvent::Loaded);
                 cx.notify();
             })
             .ok();
         });
-        Self { focus: cx.focus_handle(), data, saved, messages: None, scroll: ScrollHandle::new(), zoom: 1., _load: load }
+        Self { focus: cx.focus_handle(), data, saved, messages: None, title: None, modified: None, scroll: ScrollHandle::new(), zoom: 1., _load: load }
     }
 
     pub fn data(&self) -> &serde_json::Value {
@@ -65,6 +72,18 @@ impl DormantChatView {
 
     pub fn saved(&self) -> &SavedSession {
         &self.saved
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    pub fn modified(&self) -> Option<SystemTime> {
+        self.modified
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.messages.is_some()
     }
 
     pub fn messages(&self) -> Option<&[TranscriptMessage]> {
