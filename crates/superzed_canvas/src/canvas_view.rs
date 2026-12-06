@@ -6148,7 +6148,7 @@ mod tests {
         canvas.read_with(cx, |c, cx| {
             assert!(c.is_dormant(NodeId(2)), "ferma");
             assert!(c.terminals.is_empty() && c.starting_terminals.is_empty() && c.sessions.is_empty());
-            assert!(c.chat_titles.is_empty());
+            assert_eq!(c.chat_titles.get(&NodeId(2)).map(String::as_str), Some("acme import"), "il titolo noto resta");
             let frame = c.model.frame(NodeId(2)).expect("il nodo non e' stato rimosso");
             assert_eq!(frame.origin.x, before.origin.x, "stessa colonna");
             assert_eq!(frame.title, "acme chat");
