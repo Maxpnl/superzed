@@ -190,7 +190,7 @@ impl CanvasView {
             return;
         }
         if self.dormant.contains_key(&node) {
-            self.wake_chat(node, window, cx);
+            self.wake_chat(node, true, window, cx);
             self.notice("The chat was paused: it is resuming, try again once it is ready".to_string(), cx);
             return;
         }

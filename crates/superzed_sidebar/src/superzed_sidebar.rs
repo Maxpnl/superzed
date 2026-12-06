@@ -452,6 +452,61 @@ mod tests {
         cx.run_until_parked();
     }
 
+    // Una chat ferma (project.json la rimette sul canvas senza lanciare claude) sta nella
+    // lista con la sua fase salvata e il segno «paused»; il clic sulla riga la avvia.
+    #[gpui::test]
+    async fn a_paused_chat_shows_its_phase_and_wakes_on_click(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            terminal_view::init(cx);
+            superzed_sessions::init_test(cx, std::env::temp_dir().join("superzed-no-claude"), None);
+            superzed_canvas::init(cx);
+            crate::init(cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/repo",
+            json!({
+                "a.txt": "",
+                ".superzed": {"project.json": json!({
+                    "version": 1,
+                    "nodes": [{"id": 7, "kind": "claude", "origin": [0.0, 0.0], "size": [500.0, 300.0],
+                        "title": "acme chat", "data": {"session_id": "alice-session", "phase": "plan"}}]
+                }).to_string()}
+            }),
+        )
+        .await;
+        let project = project::Project::test(fs, ["/repo".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let mw = window.root(cx).unwrap();
+        let workspace = window.read_with(cx, |mw, _| mw.workspace().clone()).unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        cx.run_until_parked();
+        workspace.update_in(cx, |ws, window, cx| ws.focus_panel::<SessionsPanel>(window, cx));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let canvas = workspace.read_with(cx, |ws, _| superzed_canvas::canvas_for(ws).unwrap());
+        let node = superzed_canvas::NodeId(7);
+        assert!(canvas.read_with(cx, |c, _| c.is_dormant(node)), "senza transcript non parte da sola");
+        let panel = workspace.read_with(cx, |ws, cx| ws.panel::<SessionsPanel>(cx).unwrap());
+        let (tab_ix, row_ws) = panel.read_with(cx, |p, cx| {
+            let group = p.groups(cx).into_iter().next().expect("gruppo del progetto");
+            assert_eq!(group.rows.len(), 1);
+            assert_eq!(group.rows[0].paused, Some(superzed_sessions::Phase::Plan), "fase salvata, non «New»");
+            (group.tab_ix, group.workspace)
+        });
+        assert!(cx.debug_bounds(row_selector(node)).is_some(), "la riga e' disegnata");
+        cx.update(|window, cx| crate::sessions_panel::focus_session(&mw, tab_ix, row_ws, node, window, cx));
+        cx.run_until_parked();
+        assert!(!canvas.read_with(cx, |c, _| c.is_dormant(node)), "il clic sulla riga avvia la chat");
+        canvas.update(cx, |c, cx| c.remove_nodes(&[node], cx));
+        cx.run_until_parked();
+    }
+
     #[test]
     fn deploy_action_carries_query_and_options() {
         let a = crate::search_panel::deploy_action("  todo ", true, false, true).unwrap();

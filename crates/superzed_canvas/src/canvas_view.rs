@@ -17,13 +17,36 @@ use gpui::{
     WeakEntity, Window, canvas, div, point, px, rems, size,
 };
 use settings::Settings as _;
-use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, SystemTime}};
 use superzed_actions::{CanvasZoomIn, CanvasZoomOut, CanvasZoomReset};
 use terminal::Terminal;
 use terminal_view::TerminalView;
 use ui::{Label, LabelSize, prelude::*, utils::WithRemSize};
 use util::ResultExt as _;
 use workspace::{Toast, Workspace, notifications::NotificationId, superzed_layout::SuperzedProjectState};
+
+/// Chat ferme che partono alla prima apertura della tab di un progetto.
+pub const STARTUP_CHATS: usize = 6;
+/// Una chat senza attivita' da piu' di cosi' non parte da sola.
+pub const IDLE_LIMIT: Duration = Duration::from_secs(48 * 60 * 60);
+
+/// Le chat da avviare: al massimo `max`, dalla piu' recente, escluse quelle ferme da piu' di
+/// `max_age` e quelle senza transcript. Una data nel futuro (orologio sfasato) conta come
+/// recente.
+pub fn recent_chats(
+    chats: &[(NodeId, Option<SystemTime>)],
+    now: SystemTime,
+    max: usize,
+    max_age: Duration,
+) -> Vec<NodeId> {
+    let mut recent: Vec<(NodeId, SystemTime)> = chats
+        .iter()
+        .filter_map(|(id, modified)| Some((*id, (*modified)?)))
+        .filter(|(_, modified)| now.duration_since(*modified).is_ok_and(|age| age <= max_age) || *modified > now)
+        .collect();
+    recent.sort_by(|a, b| b.1.cmp(&a.1));
+    recent.into_iter().take(max).map(|(id, _)| id).collect()
+}
 
 mod automations;
 pub use automations::{AutomationRow, AutomationRuntime};
@@ -230,6 +253,9 @@ pub struct CanvasView {
     chat_titles: HashMap<NodeId, String>,
     /// Biglietti di avvio da mettere a fuoco a PTY pronto (chat svegliate a mano).
     focus_when_started: std::collections::HashSet<u64>,
+    /// Le chat recenti sono gia' partite alla prima apertura della tab (una volta per
+    /// esecuzione e per canvas): tornare sulla tab non ne avvia altre.
+    started_recent: bool,
     // superzed: il MultiWorkspace arriva dopo la creazione del workspace; l'aggancio si
     // ritenta finche' non c'e' (`ensure_multi_workspace_subscription`).
     mw_subscription: Option<Subscription>,
@@ -350,6 +376,7 @@ impl CanvasView {
             dormant: HashMap::default(),
             chat_titles: HashMap::default(),
             focus_when_started: Default::default(),
+            started_recent: false,
             next_start_ticket: 0,
             mw_subscription: None,
             save_after_load: false,
@@ -3050,6 +3077,7 @@ impl CanvasView {
                     && this.is_active_workspace(cx)
                 {
                     this.apply_editor_font(cx);
+                    this.start_recent_chats(window, cx);
                     // `activate` da' il focus al workspace dopo aver emesso l'evento:
                     // si decide dopo, quando il suo focus e' gia' stato applicato
                     cx.defer_in(window, |this, window, cx| {
@@ -3193,6 +3221,7 @@ impl CanvasView {
             self.apply_editor_font(cx);
             // superzed: all'avvio il focus va al pane attivo, invisibile se non ci sono file
             cx.defer_in(window, |this, window, cx| this.focus_canvas_if_editor_empty(window, cx));
+            self.start_recent_chats(window, cx);
         }
         // nodi creati mentre si caricava: ora si possono salvare insieme a quelli letti
         if had_changes || std::mem::take(&mut self.save_after_load) {
@@ -3399,10 +3428,13 @@ impl CanvasView {
                 // l'id puo' essere cambiato dopo la sottoscrizione (`renumber_node`)
                 let node = this.dormant.iter().find(|(_, v)| v.entity_id() == view.entity_id()).map(|(id, _)| *id);
                 if let Some(node) = node {
-                    this.wake_chat(node, window, cx);
+                    this.wake_chat(node, true, window, cx);
                 }
             }
-            DormantChatEvent::Loaded => cx.notify(),
+            DormantChatEvent::Loaded => {
+                cx.notify();
+                this.start_recent_chats(window, cx);
+            }
         });
         self.node_subscriptions.insert(id, sub);
     }
@@ -3411,10 +3443,33 @@ impl CanvasView {
         self.dormant.contains_key(&node)
     }
 
+    /// Fase salvata di una chat ferma (non e' nello `SessionStore`).
+    pub fn dormant_phase(&self, node: NodeId, cx: &App) -> Option<superzed_sessions::Phase> {
+        self.dormant.get(&node).map(|view| view.read(cx).saved().phase)
+    }
+
+    /// Alla prima apertura della tab fa partire le `STARTUP_CHATS` chat ferme piu' recenti,
+    /// senza prendere il focus. Aspetta che ogni storico sia letto: la data del transcript
+    /// decide chi parte, e prima di leggerla non si puo' scegliere.
+    fn start_recent_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.started_recent || !self.is_loaded() || !self.is_active_workspace(cx) {
+            return;
+        }
+        if !self.dormant.values().all(|view| view.read(cx).is_loaded()) {
+            return;
+        }
+        self.started_recent = true;
+        let chats: Vec<(NodeId, Option<SystemTime>)> =
+            self.dormant.iter().map(|(id, view)| (*id, view.read(cx).modified())).collect();
+        for node in recent_chats(&chats, SystemTime::now(), STARTUP_CHATS, IDLE_LIMIT) {
+            self.wake_chat(node, false, window, cx);
+        }
+    }
+
     /// Sveglia una chat addormentata: fa quello che il restore faceva prima, cioe' lancia
     /// claude con i dati salvati (`--resume` sull'account salvato, con l'avviso se non
-    /// esiste piu'). Il focus va al terminale quando e' pronto.
-    pub fn wake_chat(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+    /// esiste piu'). Con `focus` il focus va al terminale quando e' pronto.
+    pub fn wake_chat(&mut self, node: NodeId, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(frame) = self.model.frame(node).cloned() else {
             return;
         };
@@ -3429,7 +3484,7 @@ impl CanvasView {
         self.node_subscriptions.remove(&node);
         self.open_terminal(NodeKind::Claude, Some(frame), &data, window, cx);
         // il biglietto appena preso e' quello di questo avvio
-        if self.starting_terminals.get(&node) == Some(&self.next_start_ticket) {
+        if focus && self.starting_terminals.get(&node) == Some(&self.next_start_ticket) {
             self.focus_when_started.insert(self.next_start_ticket);
         }
     }
@@ -5621,7 +5676,8 @@ mod tests {
         let ids: Vec<NodeId> = canvas.read_with(cx, |c, _| c.dormant.keys().copied().collect());
         canvas.update_in(cx, |c, window, cx| {
             for id in ids {
-                c.wake_chat(id, window, cx);
+                // il workspace attivo puo' averla gia' avviata da solo: wake_chat la salta
+                c.wake_chat(id, true, window, cx);
             }
         });
         cx.run_until_parked();
@@ -5718,6 +5774,111 @@ mod tests {
         close_all(&canvas, cx);
     }
 
+    fn set_transcript_age(path: &Path, hours: u64) {
+        let modified = SystemTime::now() - Duration::from_secs(hours * 3600);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    }
+
+    /// Nove chat salvate (account a1) senza kanban: nodi 2..=8 con transcript di 5, 1, 7, 3,
+    /// 2, 6 e 4 ore fa, il 9 di 72 ore fa, il 10 senza transcript.
+    fn nine_saved_chats(dir: &Path) -> ProjectFile {
+        std::fs::create_dir_all(dir.join("cfg-a1/projects/-repo")).unwrap();
+        let ages: [(u64, Option<u64>); 9] =
+            [(2, Some(5)), (3, Some(1)), (4, Some(7)), (5, Some(3)), (6, Some(2)), (7, Some(6)), (8, Some(4)), (9, Some(72)), (10, None)];
+        let nodes: Vec<_> = ages
+            .iter()
+            .map(|(id, hours)| {
+                if let Some(hours) = hours {
+                    let path = dir.join(format!("cfg-a1/projects/-repo/s{id}.jsonl"));
+                    std::fs::write(&path, format!("{}\n", json!({"type": "user", "message": {"content": "hello from alice"}}))).unwrap();
+                    set_transcript_age(&path, *hours);
+                }
+                json!({"id": id, "kind": "claude", "origin": [10.0 * *id as f64, 10.0], "size": [500.0, 300.0],
+                    "title": "claude", "data": {"session_id": format!("s{id}"), "account": "a1"}})
+            })
+            .collect();
+        serde_json::from_value(json!({"version": PROJECT_FILE_VERSION, "nodes": nodes})).unwrap()
+    }
+
+    const STARTED_AT_OPEN: [u64; 6] = [2, 3, 5, 6, 7, 8];
+
+    fn awake_chats(canvas: &Entity<CanvasView>, cx: &mut VisualTestContext) -> Vec<u64> {
+        let mut awake: Vec<u64> =
+            canvas.read_with(cx, |c, _| c.terminals.keys().map(|id| id.0).collect());
+        awake.sort();
+        awake
+    }
+
+    #[gpui::test]
+    async fn opening_the_tab_starts_the_six_most_recent_chats(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (_ws, canvas, _fs, cx) = workspace_with_repo(cx, json!({})).await;
+        with_accounts(cx, dir.path(), &[(90., 90.), (10., 10.)]);
+        let file = nine_saved_chats(dir.path());
+        canvas.update_in(cx, |c, window, cx| {
+            c.test_claude_pty = Some(zsh_spec());
+            c.persist.as_mut().unwrap().loaded = false;
+            c.finish_load(LoadOutcome::Loaded(file), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(awake_chats(&canvas, cx), STARTED_AT_OPEN, "le 6 piu' recenti, non quella a 7 h, a 72 h o senza transcript");
+        canvas.read_with(cx, |c, _| {
+            for id in [4, 9, 10] {
+                assert!(c.is_dormant(NodeId(id)), "il nodo {id} resta fermo");
+            }
+        });
+        for id in STARTED_AT_OPEN {
+            let handle = canvas.read_with(cx, |c, cx| c.node_focus_handle(NodeId(id), cx).unwrap());
+            cx.update(|window, _| assert!(!handle.is_focused(window), "il nodo {id} non prende il focus"));
+        }
+        // riattivare la tab non avvia altro
+        canvas.update_in(cx, |c, window, cx| c.start_recent_chats(window, cx));
+        cx.run_until_parked();
+        assert_eq!(awake_chats(&canvas, cx), STARTED_AT_OPEN);
+        close_all(&canvas, cx);
+    }
+
+    #[gpui::test]
+    async fn a_background_tab_starts_its_chats_only_when_activated(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let (mw, a, b, cx) = two_projects(cx).await;
+        assert_eq!(mw.read_with(cx, |mw, _| mw.workspace().clone()), b);
+        with_accounts(cx, dir.path(), &[(90., 90.), (10., 10.)]);
+        let canvas = a.read_with(cx, |ws, _| crate::canvas_for(ws).expect("canvas"));
+        let file = nine_saved_chats(dir.path());
+        canvas.update_in(cx, |c, window, cx| {
+            c.test_claude_pty = Some(zsh_spec());
+            c.start_load(window, cx);
+        });
+        cx.run_until_parked();
+        canvas.update_in(cx, |c, window, cx| {
+            c.persist.as_mut().unwrap().loaded = false;
+            c.finish_load(LoadOutcome::Loaded(file), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(awake_chats(&canvas, cx).is_empty(), "tab non attiva: niente parte");
+        mw.update_in(cx, |mw, window, cx| mw.activate(a.clone(), None, window, cx));
+        cx.run_until_parked();
+        assert_eq!(awake_chats(&canvas, cx), STARTED_AT_OPEN);
+        close_all(&canvas, cx);
+    }
+
+    #[test]
+    fn recent_chats_picks_the_newest_within_the_limits() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let ago = |hours: u64| Some(now - Duration::from_secs(hours * 3600));
+        let chats: Vec<(NodeId, Option<SystemTime>)> =
+            (1..=8).rev().map(|hours| (NodeId(hours), ago(hours))).collect();
+        let picked = recent_chats(&chats, now, STARTUP_CHATS, IDLE_LIMIT);
+        assert_eq!(picked, (1..=6).map(NodeId).collect::<Vec<_>>(), "le 6 piu' recenti, dalla piu' recente");
+        let edge = [(NodeId(1), ago(47)), (NodeId(2), ago(49)), (NodeId(3), None)];
+        assert_eq!(recent_chats(&edge, now, STARTUP_CHATS, IDLE_LIMIT), vec![NodeId(1)], "47 h si, 49 h no, senza transcript mai");
+        let future = [(NodeId(1), ago(2)), (NodeId(2), Some(now + Duration::from_secs(3600)))];
+        assert_eq!(recent_chats(&future, now, STARTUP_CHATS, IDLE_LIMIT), vec![NodeId(2), NodeId(1)], "il futuro conta come recente");
+    }
+
     /// Canvas con un kanban e una chat salvata (account a1, fase Piano, transcript con due
     /// messaggi) ripristinati dal file: la chat torna addormentata.
     async fn restored_dormant_chat(
@@ -5742,6 +5903,8 @@ mod tests {
         ];
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
         std::fs::write(dir.join("cfg-a1/projects/-repo/abc.jsonl"), text).unwrap();
+        // vecchio di 72 ore: l'apertura della tab non la avvia, resta ferma
+        set_transcript_age(&dir.join("cfg-a1/projects/-repo/abc.jsonl"), 72);
         let file: ProjectFile = serde_json::from_value(json!({
             "version": PROJECT_FILE_VERSION,
             "nodes": [
@@ -5839,7 +6002,7 @@ mod tests {
             let view = c.dormant[&NodeId(2)].read(cx);
             assert!(view.is_loaded() && view.modified().is_some());
         });
-        canvas.update_in(cx, |c, window, cx| c.wake_chat(NodeId(2), window, cx));
+        canvas.update_in(cx, |c, window, cx| c.wake_chat(NodeId(2), true, window, cx));
         canvas.read_with(cx, |c, cx| {
             assert!(!c.is_dormant(NodeId(2)));
             assert_eq!(title(c, cx).as_deref(), Some("acme import"), "il titolo resta dopo il risveglio");

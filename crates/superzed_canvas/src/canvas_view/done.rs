@@ -541,7 +541,7 @@ impl CanvasView {
             self.open_done_review(&session_id, window, cx);
         } else if dormant.is_some() {
             // il report si chiede alla chat: va svegliata
-            self.wake_chat(node, window, cx);
+            self.wake_chat(node, true, window, cx);
             self.notice("The chat was paused: it is resuming, try again once it is ready".to_string(), cx);
         } else {
             self.start_done_pipeline(node, cx);

@@ -28,6 +28,8 @@ pub struct SessionRow {
     pub kind: NodeKind,
     pub title: String,
     pub session: Option<Session>,
+    /// Chat ferma (non e' partita): la fase salvata, al posto della sessione che non ha.
+    pub paused: Option<superzed_sessions::Phase>,
     /// File toccati dalla chat ancora non committati (`superzed_canvas::uncommitted_files`).
     pub uncommitted: Vec<superzed_canvas::UncommittedFile>,
     /// Chiesto a claude di committare prima di chiudersi.
@@ -199,6 +201,7 @@ impl SessionsPanel {
                         session: canvas
                             .session_key(node)
                             .and_then(|key| store.as_ref()?.read(cx).get(key).cloned()),
+                        paused: canvas.dormant_phase(node, cx),
                         uncommitted: canvas.node_uncommitted_files(node, cx),
                         committing: canvas.is_committing(node),
                         golden: canvas.model().frame(node).is_some_and(|f| f.golden),
@@ -339,6 +342,10 @@ pub fn focus_session(
                     canvas.update(cx, |c, cx| {
                         c.focus_node(node, window, cx);
                         c.zoom_to_node_when_ready(node, cx);
+                        // una chat ferma parte al clic sulla riga
+                        if c.is_dormant(node) {
+                            c.wake_chat(node, true, window, cx);
+                        }
                     });
                 }
             })
@@ -499,7 +506,10 @@ impl SessionsPanel {
         // pallino di stato, col tooltip dell'icona di stato del nodo
         let state = session.map(|s| &s.state);
         let scheduled = session.is_some_and(|s| s.waiting_on_schedule());
+        // chat ferma: pallino vuoto, per distinguerla da una viva senza sessione
+        let paused = row.paused.is_some();
         let dot = status_dot(status_dot_color(state, scheduled, cx), cx)
+            .when(paused, |d| d.bg(gpui::transparent_black()).border_1().border_color(Color::Muted.color(cx)))
             .id(("superzed-session-status", status_id))
             .debug_selector(move || format!("superzed-session-status-{status_id}"))
             .when_some(
@@ -563,7 +573,9 @@ impl SessionsPanel {
                     }),
             )
         });
-        let subtitle = subtitle_with_project(project.as_deref(), row_subtitle(row.kind, session, row.committing));
+        let phase_label = row.paused.map_or_else(|| row_subtitle(row.kind, session, row.committing), |phase| phase.label());
+        let subtitle = subtitle_with_project(project.as_deref(), phase_label);
+        let paused_label = paused.then(|| Label::new("paused").size(LabelSize::Small).color(Color::Muted));
         let (mw, ws) = (mw.clone(), workspace.clone());
         // rientro della seconda riga: sotto il titolo (pallino + tipo + spazi)
         let indent = status_dot_size() + rems(0.625 + 2. * 0.375);
@@ -602,6 +614,7 @@ impl SessionsPanel {
                             })
                             .child(Label::new(title).truncate()),
                     )
+                    .children(paused_label)
                     .children(uncommitted)
                     .children(subagents)
                     .children(account)
@@ -1158,6 +1171,7 @@ mod tests {
                 s.model = model.map(Into::into);
                 s
             }),
+            paused: None,
             uncommitted: Vec::new(),
             committing: false,
             golden: false,
