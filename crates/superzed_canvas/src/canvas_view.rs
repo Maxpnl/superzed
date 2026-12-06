@@ -27,8 +27,9 @@ use workspace::{Toast, Workspace, notifications::NotificationId, superzed_layout
 
 /// Chat ferme che partono alla prima apertura della tab di un progetto.
 pub const STARTUP_CHATS: usize = 6;
-/// Una chat senza attivita' da piu' di cosi' non parte da sola.
+/// Ogni quanto si cercano le chat vive da fermare.
 const SLEEP_CHECK: Duration = Duration::from_secs(10 * 60);
+/// Una chat senza attivita' da piu' di cosi' non parte da sola.
 pub const IDLE_LIMIT: Duration = Duration::from_secs(48 * 60 * 60);
 
 /// Le chat da avviare: al massimo `max`, dalla piu' recente, escluse quelle ferme da piu' di
@@ -3481,6 +3482,18 @@ impl CanvasView {
         }
     }
 
+    /// Porta il focus a una chat: la ferma parte con il focus, quella che sta partendo lo
+    /// prende appena il terminale e' pronto, quella viva lo prende subito.
+    pub fn focus_or_wake(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_dormant(node) {
+            self.wake_chat(node, true, window, cx);
+        } else if let Some(ticket) = self.starting_terminals.get(&node) {
+            self.focus_when_started.insert(*ticket);
+        } else {
+            self.focus_node(node, window, cx);
+        }
+    }
+
     /// Ferma una chat viva: chiude claude e al suo posto mette la vista ferma, nella stessa
     /// colonna e con gli stessi dati salvati. Non e' una chiusura: il nodo resta.
     pub fn sleep_chat(&mut self, node: NodeId, window: &mut Window, cx: &mut Context<Self>) {
@@ -3491,6 +3504,11 @@ impl CanvasView {
         if data.is_null() {
             return;
         }
+        // il titolo che si vede ora (OSC del terminale) resta fino alla lettura del transcript
+        let shown = self.node_title(&frame, cx);
+        if frame.kind == NodeKind::Claude && frame.title == "claude" && shown != "claude" {
+            self.chat_titles.insert(node, shown);
+        }
         // prima della chiusura del PTY: l'uscita del terminale rimuoverebbe il nodo
         self.node_subscriptions.remove(&node);
         self.drop_sessions(&[node], cx);
@@ -3500,7 +3518,8 @@ impl CanvasView {
         self.terminals.remove(&node);
         self.pending_sessions.remove(&node);
         self.starting_terminals.remove(&node);
-        self.chat_titles.remove(&node);
+        self.recent_switches.remove(&node);
+        // il titolo noto resta finche' la vista ferma non ha letto il transcript
         self.restore_dormant(frame, &data, window, cx);
         self.schedule_save(cx);
     }
@@ -3530,7 +3549,8 @@ impl CanvasView {
             let Some(live) = store.read(cx).get(&session.key) else {
                 continue;
             };
-            let from_state = real_now.checked_sub(live.state_changed_at.elapsed()).unwrap_or(SystemTime::UNIX_EPOCH);
+            // orologio di sistema: l'`Instant` su macOS non avanza mentre il Mac dorme
+            let from_state = live.state_changed_wall;
             // senza hook per due giorni lo stato e' vecchio: il transcript (solo metadati) lo conferma
             if !superzed_sessions::idle_for_sleep(live, from_state, now, IDLE_LIMIT) {
                 continue;

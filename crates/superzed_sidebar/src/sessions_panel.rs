@@ -340,12 +340,9 @@ pub fn focus_session(
                 }
                 if let Some(canvas) = canvas_for(workspace.read(cx)) {
                     canvas.update(cx, |c, cx| {
-                        c.focus_node(node, window, cx);
+                        // l'attivazione della tab puo' aver gia' avviato la chat senza focus
+                        c.focus_or_wake(node, window, cx);
                         c.zoom_to_node_when_ready(node, cx);
-                        // una chat ferma parte al clic sulla riga
-                        if c.is_dormant(node) {
-                            c.wake_chat(node, true, window, cx);
-                        }
                     });
                 }
             })

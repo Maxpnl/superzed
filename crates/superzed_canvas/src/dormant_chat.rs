@@ -204,7 +204,7 @@ impl DormantChatView {
         style
     }
 
-    fn entry_row(&self, ix: usize, entry: &Entry, font: &HistoryFont, window: &Window, cx: &App) -> gpui::AnyElement {
+    fn entry_row(&self, ix: usize, entry: &Entry, font: &HistoryFont, markdown_style: &MarkdownStyle, cx: &App) -> gpui::AnyElement {
         let colors = cx.theme().colors();
         let label = |text: &'static str, color: gpui::Hsla| {
             div().text_size(font.size * 0.8).font_weight(FontWeight::BOLD).text_color(color).child(text)
@@ -234,7 +234,7 @@ impl DormantChatView {
                 .id(("superzed-dormant-message", ix))
                 .gap_1()
                 .child(label("Claude", colors.text_accent))
-                .child(MarkdownElement::new(markdown.clone(), Self::markdown_style(font, window, cx)))
+                .child(MarkdownElement::new(markdown.clone(), markdown_style.clone()))
                 .into_any_element(),
         }
     }
@@ -262,6 +262,7 @@ impl Render for DormantChatView {
             }
             Some(_) => {
                 let font = self.font(cx);
+                let markdown_style = Self::markdown_style(&font, window, cx);
                 div().flex_1().min_h_0().child(
                     v_flex()
                         .id("superzed-dormant-history")
@@ -276,7 +277,7 @@ impl Render for DormantChatView {
                         .font_family(font.family.clone())
                         .text_size(font.size)
                         .line_height(relative(font.line_height))
-                        .children(self.entries.iter().enumerate().map(|(ix, e)| self.entry_row(ix, e, &font, window, cx))),
+                        .children(self.entries.iter().enumerate().map(|(ix, e)| self.entry_row(ix, e, &font, &markdown_style, cx))),
                 )
             }
         };

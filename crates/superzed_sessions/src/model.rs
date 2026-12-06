@@ -62,6 +62,9 @@ pub struct Session {
     /// Ultimo cambio di `state`: ordina la vista per priorita' e fa ripartire il
     /// rimbalzo dell'avviso solo a un nuovo ingresso nello stato.
     pub state_changed_at: std::time::Instant,
+    /// Come `state_changed_at` ma sull'orologio di sistema: l'`Instant` su macOS non conta il
+    /// tempo a Mac in stop, e il controllo delle 48 ore deve contarlo.
+    pub state_changed_wall: std::time::SystemTime,
     /// File scritti da claude con Edit/Write/MultiEdit/NotebookEdit in questa sessione
     /// (path assoluti, solo in memoria). Le modifiche via Bash non si vedono.
     pub touched_files: std::collections::BTreeSet<PathBuf>,
@@ -169,6 +172,7 @@ impl Session {
         if self.state != state {
             self.state = state;
             self.state_changed_at = std::time::Instant::now();
+            self.state_changed_wall = std::time::SystemTime::now();
         }
     }
 
@@ -215,6 +219,7 @@ impl Session {
             transcript: None,
             phase: crate::Phase::New,
             state_changed_at: std::time::Instant::now(),
+            state_changed_wall: std::time::SystemTime::now(),
             touched_files: Default::default(),
             background_tasks: 0,
             active_subagents: Default::default(),
@@ -849,10 +854,14 @@ mod tests {
         let mut s = after(&["user_prompt_submit"]);
         let old = s.state_changed_at.checked_sub(std::time::Duration::from_secs(60)).unwrap();
         s.state_changed_at = old;
+        let old_wall = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        s.state_changed_wall = old_wall;
         apply_hook(&mut s, &fx("user_prompt_submit"), false);
         assert_eq!(s.state_changed_at, old, "Working -> Working non conta");
+        assert_eq!(s.state_changed_wall, old_wall);
         apply_hook(&mut s, &fx("stop"), false);
         assert!(s.state_changed_at > old, "Working -> Done conta");
+        assert!(s.state_changed_wall > old_wall);
     }
 
     #[test]

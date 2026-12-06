@@ -507,6 +507,69 @@ mod tests {
         cx.run_until_parked();
     }
 
+    // Review finale I1: la chat e' fra le 6 recenti di una tab mai aperta. L'attivazione
+    // della tab la avvia senza focus, e il clic sulla riga deve comunque darle il focus.
+    #[gpui::test]
+    async fn clicking_a_paused_chat_in_an_unopened_tab_focuses_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let config = tempfile::tempdir().unwrap();
+        let transcripts = config.path().join("projects/-b");
+        std::fs::create_dir_all(&transcripts).unwrap();
+        let line = json!({"type": "user", "message": {"content": "hello from alice"}});
+        std::fs::write(transcripts.join("alice-session.jsonl"), format!("{line}\n")).unwrap();
+        let config_dir = config.path().to_path_buf();
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            terminal_view::init(cx);
+            superzed_sessions::init_test(cx, config_dir, None);
+            superzed_canvas::init(cx);
+            crate::init(cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/a", json!({ "f.txt": "" })).await;
+        fs.insert_tree(
+            "/b",
+            json!({
+                "f.txt": "",
+                ".superzed": {"project.json": json!({
+                    "version": 1,
+                    "nodes": [{"id": 7, "kind": "claude", "origin": [0.0, 0.0], "size": [500.0, 300.0],
+                        "title": "acme chat", "data": {"session_id": "alice-session", "phase": "plan"}}]
+                }).to_string()}
+            }),
+        )
+        .await;
+        let pa = project::Project::test(fs.clone(), ["/a".as_ref()], cx).await;
+        let pb = project::Project::test(fs.clone(), ["/b".as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(pa, window, cx));
+        let mw = window.root(cx).unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        mw.update_in(cx, |mw, window, cx| {
+            mw.test_add_workspace(pb, window, cx);
+        });
+        cx.run_until_parked();
+        let active = mw.read_with(cx, |mw, _| mw.workspace().clone());
+        let other = mw.read_with(cx, |mw, _| mw.workspaces().find(|w| **w != active).cloned().unwrap());
+        let canvas = other.read_with(cx, |ws, _| superzed_canvas::canvas_for(ws).unwrap());
+        let node = superzed_canvas::NodeId(7);
+        assert!(canvas.read_with(cx, |c, _| c.is_dormant(node)), "tab mai aperta: la chat e' ferma");
+        let panel = active.read_with(cx, |ws, cx| ws.panel::<SessionsPanel>(cx).unwrap());
+        let (tab_ix, row_ws) = panel.read_with(cx, |p, cx| {
+            let g = p.groups(cx).into_iter().find(|g| !g.is_active).expect("gruppo dell'altro progetto");
+            (g.tab_ix, g.workspace)
+        });
+        cx.update(|window, cx| crate::sessions_panel::focus_session(&mw, tab_ix, row_ws, node, window, cx));
+        cx.run_until_parked();
+        assert!(!canvas.read_with(cx, |c, _| c.is_dormant(node)), "la chat e' partita");
+        let focused = canvas.read_with(cx, |c, cx| c.node_focus_handle(node, cx).expect("terminale della chat"));
+        cx.update(|window, _| assert!(focused.is_focused(window), "la chat cliccata ha il focus"));
+        canvas.update(cx, |c, cx| c.remove_nodes(&[node], cx));
+        cx.run_until_parked();
+    }
+
     #[test]
     fn deploy_action_carries_query_and_options() {
         let a = crate::search_panel::deploy_action("  todo ", true, false, true).unwrap();
