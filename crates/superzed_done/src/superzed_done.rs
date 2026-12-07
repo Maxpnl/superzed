@@ -39,8 +39,6 @@ pub use headless::{
 
 use gpui::{App, Global};
 use std::{path::PathBuf, sync::Arc};
-use crate::gh::PmConfig;
-use crate::runner::{ProcessRunner, Runner};
 
 /// Esito di una scrittura: l'esito completo (anche delle scritture di prima), le voci di
 /// questa e l'eventuale errore di salvataggio.
