@@ -270,7 +270,7 @@ impl Render for DormantChatView {
                         .size_full()
                         .track_scroll(&self.scroll)
                         .overflow_y_scroll()
-                        .on_scroll_wheel(cx.listener(|this, _, _, _| this.pinned = false))
+                        .on_scroll(cx.listener(|this, _, _, _| this.pinned = false))
                         .px_4()
                         .py_3()
                         .gap_4()
