@@ -62,9 +62,9 @@ jobs:
 
       - name: Clippy
         if: github.ref_name == 'shell'
-        run: ./script/clippy -p superzed_accounts -p superzed_actions -p superzed_canvas -p superzed_done -p superzed_ipc -p superzed_notifications -p superzed_sessions -p superzed_sidebar -p superzed_sources
+        run: ./script/clippy -p superzed_accounts -p superzed_actions -p superzed_canvas -p superzed_done -p superzed_ipc -p superzed_sessions -p superzed_sidebar
 
       - name: Tests
         # also when clippy fails: lint debt must not hide test results
         if: ${{ !cancelled() && github.ref_name == 'shell' }}
-        run: cargo test -p superzed_accounts -p superzed_actions -p superzed_canvas -p superzed_done -p superzed_ipc -p superzed_notifications -p superzed_sessions -p superzed_sidebar -p superzed_sources
+        run: cargo test -p superzed_accounts -p superzed_actions -p superzed_canvas -p superzed_done -p superzed_ipc -p superzed_sessions -p superzed_sidebar

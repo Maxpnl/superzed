@@ -8,8 +8,8 @@ use std::path::Path;
 use superzed_done::{DoneEnv, WAITING_FILE, WaitingItem};
 use superzed_ipc::IpcReply;
 use superzed_sessions::SessionState;
-use superzed_sources::Runner;
-use superzed_sources::github::PmConfig;
+use superzed_done::Runner;
+use superzed_done::PmConfig;
 
 pub const STATUS_REFRESH: Duration = Duration::from_secs(60);
 const STATUS_SIZE: (f32, f32) = (720., 520.);
@@ -495,7 +495,7 @@ pub(super) mod tests {
     use std::os::unix::net::UnixStream;
     use superzed_done::test_support::write_git_origin;
     use superzed_sessions::{InputKind, Phase, SessionTimes};
-    use superzed_sources::test_support::{FakeRunner, fail, ok};
+    use superzed_done::test_support::{FakeRunner, fail, ok};
 
     const LIST: &str = r#"[
  {"number":171,"title":"Firewall rule for the reporting database","body":"Waiting on: Ops team\n\nthe reporting job times out","createdAt":"2026-11-09T10:00:00Z","url":"https://github.com/acme/acme_app/issues/171","assignees":[]},
@@ -791,7 +791,7 @@ pub(super) mod tests {
             program: &str,
             args: &[String],
             stdin: Option<String>,
-        ) -> futures::future::BoxFuture<'static, Result<superzed_sources::RunOutput, superzed_sources::RunError>> {
+        ) -> futures::future::BoxFuture<'static, Result<superzed_done::RunOutput, superzed_done::RunError>> {
             let line = std::iter::once(program.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ");
             let result = self.inner.run(program, args, stdin);
             let gate = if line.contains(self.needle) { self.gate.lock().unwrap().take() } else { None };

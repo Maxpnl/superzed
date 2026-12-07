@@ -21,8 +21,8 @@ pub fn init_test(cx: &mut TestAppContext) {
         // test non mette i suoi finti con `superzed_done::init_test`
         superzed_done::init_test(
             cx,
-            superzed_sources::test_support::FakeRunner::new(),
-            superzed_sources::test_support::FakeRunner::new(),
+            superzed_done::test_support::FakeRunner::new(),
+            superzed_done::test_support::FakeRunner::new(),
             None,
         );
         crate::init(cx);

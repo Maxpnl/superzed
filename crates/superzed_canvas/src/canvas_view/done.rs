@@ -14,8 +14,8 @@ use gpui::Global;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use superzed_done::{Action, DoneEnv, Preview, Report, RunResult, WriteRun};
-use superzed_sources::Runner;
-use superzed_sources::github::PmConfig;
+use superzed_done::Runner;
+use superzed_done::PmConfig;
 
 /// Quanto si aspetta la chat occupata, e poi il file del report.
 pub const REPORT_WAIT: Duration = Duration::from_secs(180);
@@ -212,7 +212,6 @@ fn done_written(canvas: WeakEntity<CanvasView>, job: WriteJob, sent: &[Action], 
             if let Some(node) = c.node_for_session(&session_id, cx) {
                 c.set_done_status(node, status, cx);
             }
-            c.refresh_github_panels(cx);
         })
         .ok();
 }
@@ -636,22 +635,6 @@ impl CanvasView {
         }
         spawn_done_write(cx.entity().downgrade(), env.gh.clone(), job, actions, path, cx);
     }
-
-    /// I pannelli delle fonti GitHub aperti sul canvas si ricaricano (5A).
-    fn refresh_github_panels(&mut self, cx: &mut Context<Self>) {
-        let store = superzed_sources::ConnectionStore::global(cx);
-        let views: Vec<Entity<SourcePanelView>> =
-            self.model.frames().iter().filter(|f| f.kind == NodeKind::Source).filter_map(|f| self.source_view(f.id)).collect();
-        for view in views {
-            let github = store
-                .as_ref()
-                .and_then(|s| s.read(cx).get(view.read(cx).connection()).map(|c| c.kind() == superzed_sources::ConnectionKind::Github))
-                .unwrap_or(false);
-            if github {
-                view.update(cx, |v, cx| v.refresh(cx));
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -663,9 +646,8 @@ pub(crate) mod tests {
     use serde_json::json;
     use superzed_done::test_support::{REPORT_JSON, SID, claude_output, write_git_origin, write_runner};
     use superzed_sessions::Phase;
-    use superzed_sources::test_support::{FakeRunner, fail, ok};
+    use superzed_done::test_support::{FakeRunner, fail, ok};
     use crate::done_review::DoneReviewModal;
-    use super::super::tests::with_sources;
     use superzed_done::{RunResult, test_support::marker_hits};
 
     #[test]
@@ -695,8 +677,6 @@ pub(crate) mod tests {
         let (text, level, _) = done_status_view("GitHub: the project has no folder");
         assert_eq!((text, level), ("GitHub: error", DoneLevel::Error));
     }
-
-    use superzed_sources::test_support::{github_connections, github_runner};
 
     pub(crate) const KEY: &str = "done-chat";
     const TRANSCRIPT: &str = "{\"type\":\"user\",\"message\":\"importa gli utenti\"}\n";
@@ -1295,23 +1275,6 @@ pub(crate) mod tests {
         close_all(&canvas, cx);
     }
 
-    #[gpui::test]
-    async fn github_panels_refresh_after_a_write(cx: &mut TestAppContext) {
-        let sources = github_runner();
-        let (_store, _sources_dir) = with_sources(cx, sources.clone(), github_connections());
-        let (chat, cx) = done_chat(cx, true).await;
-        with_report(&chat);
-        chat.canvas.update_in(cx, |c, window, cx| {
-            c.new_source_panel("gh", window, cx);
-        });
-        cx.run_until_parked();
-        let before = sources.count("gh project item-list");
-        assert!(before >= 1);
-        write_all(&review(&chat, cx), cx);
-        assert_eq!(sources.count("gh project item-list"), before + 1, "il pannello GitHub si ricarica");
-        close_all(&chat.canvas, cx);
-    }
-
     /// `gh` finto che si ferma su un comando finche' non si apre il cancello.
     struct Gated {
         inner: Arc<FakeRunner>,
@@ -1319,13 +1282,13 @@ pub(crate) mod tests {
         gate: futures::future::Shared<futures::channel::oneshot::Receiver<()>>,
     }
 
-    impl superzed_sources::Runner for Gated {
+    impl superzed_done::Runner for Gated {
         fn run(
             &self,
             program: &str,
             args: &[String],
             stdin: Option<String>,
-        ) -> futures::future::BoxFuture<'static, Result<superzed_sources::RunOutput, superzed_sources::RunError>> {
+        ) -> futures::future::BoxFuture<'static, Result<superzed_done::RunOutput, superzed_done::RunError>> {
             let line = std::iter::once(program.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ");
             let result = self.inner.run(program, args, stdin);
             let gate = line.contains(self.needle).then(|| self.gate.clone());

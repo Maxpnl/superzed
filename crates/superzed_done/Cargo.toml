@@ -12,7 +12,7 @@ workspace = true
 path = "src/superzed_done.rs"
 
 [features]
-test-support = ["superzed_sources/test-support"]
+test-support = []
 
 [dependencies]
 chrono.workspace = true
@@ -21,10 +21,10 @@ gpui.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smol.workspace = true
 superzed_sessions.workspace = true
-superzed_sources.workspace = true
+util.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-superzed_sources = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

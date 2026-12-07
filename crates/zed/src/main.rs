@@ -771,8 +771,6 @@ fn main() {
         superzed_sessions::init(cx);
         // superzed: account claude, quote e scheduler (sottoprogetto 3)
         superzed_accounts::init(cx);
-        // superzed: fonti esterne e tunnel (sottoprogetto 5A)
-        superzed_sources::init(cx);
         // superzed: pipeline Fatto → GitHub (sottoprogetto 4)
         superzed_done::init(cx);
         superzed_canvas::init(cx);

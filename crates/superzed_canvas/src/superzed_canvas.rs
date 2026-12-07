@@ -16,9 +16,6 @@ pub mod process;
 pub mod prompt_picker;
 pub mod registry;
 pub mod schedule;
-pub mod severity_style;
-pub mod source_node;
-pub mod source_picker;
 pub mod status_node;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -103,9 +100,6 @@ pub fn init(cx: &mut App) {
                 with_canvas(ws, window, cx, |c, window, cx| {
                     c.open_status(window, cx);
                 })
-            })
-            .register_action(|ws, _: &crate::source_picker::NewSourcePanel, window, cx| {
-                crate::source_picker::new_source_panel_from_picker(ws, window, cx)
             })
             // Task 22: con il focus in un pannello della sidebar (senza la propria azione
             // sul canvas, piu' annidata: vedi `canvas_view.rs`) FocusNextArea/FocusPreviousArea

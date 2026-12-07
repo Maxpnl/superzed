@@ -1,7 +1,7 @@
 //! Worktree di un repository, letti con `git` attraverso il runner: sporco e distanza dal ramo base.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use superzed_sources::Runner;
+use superzed_done::Runner;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Head {
@@ -140,7 +140,7 @@ pub async fn read_worktrees(runner: &Arc<dyn Runner>, root: &Path) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use superzed_sources::test_support::{FakeRunner, fail, ok};
+    use superzed_done::test_support::{FakeRunner, fail, ok};
 
     fn runner(r: &Arc<FakeRunner>) -> Arc<dyn Runner> {
         r.clone()

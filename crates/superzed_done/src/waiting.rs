@@ -6,8 +6,8 @@ use crate::report::safe_session_id;
 use crate::result::FoundIssue;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use superzed_sources::Runner;
-use superzed_sources::github::PmConfig;
+use crate::gh::PmConfig;
+use crate::runner::Runner;
 
 pub const WAITING_FILE: &str = ".superzed/waiting.json";
 
@@ -237,7 +237,7 @@ pub async fn close_waiting(runner: &Arc<dyn Runner>, cfg: &PmConfig, number: u64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use superzed_sources::test_support::{FakeRunner, fail, ok};
+    use crate::test_support::{FakeRunner, fail, ok};
 
     fn runner(r: &Arc<FakeRunner>) -> Arc<dyn Runner> {
         r.clone()

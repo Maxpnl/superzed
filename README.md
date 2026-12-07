@@ -82,10 +82,6 @@ Schedule a prompt to run every morning, every few hours or once a week, in its o
 
 `cmd-shift-m` opens your saved prompts: Markdown files with placeholders, global or per project (`.superzed/prompts`). Pick one and a fresh chat starts with it.
 
-### Sources: your production data next to the chat
-
-Pin live panels on the canvas, such as **GitHub** issues and project boards, **HyperDX / ClickHouse** logs reached through a managed SSH tunnel (read-only), or **Zabbix** problems. Filter them, and start a chat from any row with the details already attached.
-
 ## Shortcuts
 
 Hold `cmd` for a moment to see all of them.
@@ -100,7 +96,7 @@ Hold `cmd` for a moment to see all of them.
 | `cmd-shift-←/→` | Move the chat to the previous / next column |
 | `cmd-g` | Mark a chat golden |
 | `cmd-shift-w` | Close idle chats |
-| `cmd-1` … `cmd-5` | Files, Git, Sessions, Search, Sources |
+| `cmd-1` … `cmd-4` | Files, Git, Sessions, Search |
 | `ctrl-1` … `ctrl-9` · `ctrl-tab` | Switch project tab |
 | `cmd-+` / `cmd--` / `cmd-0` | Zoom the canvas |
 
@@ -112,7 +108,7 @@ You will need:
 
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) on your `PATH`.
 - Optionally, the [superpowers](https://github.com/obra/superpowers) plugin, so the kanban can follow phases automatically.
-- Optionally, the [`gh`](https://cli.github.com) CLI, logged in, for the GitHub source, Done → GitHub and waits.
+- Optionally, the [`gh`](https://cli.github.com) CLI, logged in, for Done → GitHub and waits.
 
 **Accounts** live in `~/.config/superzed/accounts.json`. On first launch they are imported from nodeterm if you use it. You can also create or delete an account by right-clicking an account in the Sessions panel's Limits section or in the status bar: a new account opens a chat where Claude Code asks you to log in, and deleting one leaves its folder on disk. Or list them yourself:
 

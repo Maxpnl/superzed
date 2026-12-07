@@ -17677,7 +17677,6 @@ dependencies = [
  "fs",
  "futures 0.3.34",
  "gpui",
- "http_client",
  "libc",
  "log",
  "markdown",
@@ -17692,7 +17691,6 @@ dependencies = [
  "superzed_done",
  "superzed_ipc",
  "superzed_sessions",
- "superzed_sources",
  "task",
  "tempfile",
  "terminal",
@@ -17709,14 +17707,16 @@ dependencies = [
 name = "superzed_done"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "futures 0.3.34",
  "gpui",
  "log",
  "serde",
  "serde_json",
+ "smol",
  "superzed_sessions",
- "superzed_sources",
  "tempfile",
+ "util",
 ]
 
 [[package]]
@@ -17757,7 +17757,6 @@ dependencies = [
  "fs",
  "git_ui",
  "gpui",
- "http_client",
  "menu",
  "project",
  "project_panel",
@@ -17769,7 +17768,6 @@ dependencies = [
  "superzed_canvas",
  "superzed_ipc",
  "superzed_sessions",
- "superzed_sources",
  "task",
  "tempfile",
  "terminal_view",
@@ -17778,26 +17776,6 @@ dependencies = [
  "ui",
  "util",
  "workspace",
-]
-
-[[package]]
-name = "superzed_sources"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "collections",
- "futures 0.3.34",
- "gpui",
- "http_client",
- "log",
- "paths",
- "serde",
- "serde_json",
- "smol",
- "tempfile",
- "url",
- "util",
 ]
 
 [[package]]
@@ -23184,7 +23162,6 @@ dependencies = [
  "superzed_done",
  "superzed_sessions",
  "superzed_sidebar",
- "superzed_sources",
  "svg_preview",
  "sysinfo 0.39.6",
  "system_specs",

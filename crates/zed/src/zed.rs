@@ -8400,8 +8400,6 @@ mod tests {
             ("ctrl-tab", "superzed::NextProjectTab"),
             ("ctrl-1", "superzed::ActivateProjectTab"),
             ("cmd-1", "superzed::SidebarView"),
-            ("cmd-5", "superzed::SidebarView"),
-            ("cmd-6", "superzed::SidebarView"),
             ("cmd-j", "superzed::FocusCanvas"),
         ] {
             assert_eq!(superzed_resolve(cx, key, &stack).as_deref(), Some(action), "{key}");
@@ -8439,12 +8437,11 @@ mod tests {
             ("cmd-alt-right", "superzed::FocusNextArea"),
             ("cmd-alt-left", "superzed::FocusPreviousArea"),
         ];
-        let stacks: [&[&str]; 5] = [
+        let stacks: [&[&str]; 4] = [
             &["Workspace", "Canvas", "Terminal"],
             &["Workspace", "Canvas", "KanbanChat", "Terminal"],
             &["Workspace", "Canvas CanvasFocused"],
             &["Workspace", "Canvas", "Kanban"],
-            &["Workspace", "Canvas", "SuperzedSourcePanel"],
         ];
         for stack in stacks {
             for (key, action) in keys {
@@ -8482,15 +8479,14 @@ mod tests {
         assert_eq!(superzed_resolve(cx, "cmd-alt-left", &pane_editor).as_deref(), Some("pane::ActivatePreviousItem"));
     }
 
-    // superzed: con il focus in uno dei tre pannelli della sidebar (Sessioni, Fonti,
-    // Ricerca) cmd-alt-destra/sinistra risolvono comunque al cambio area (il
-    // gestore lato workspace inoltra al canvas del progetto attivo).
+    // superzed: con il focus in uno dei pannelli della sidebar (Sessioni, Ricerca)
+    // cmd-alt-destra/sinistra risolvono comunque al cambio area (il gestore lato
+    // workspace inoltra al canvas del progetto attivo).
     #[gpui::test]
     fn test_superzed_focus_area_keys_resolve_from_sidebar_panels(cx: &mut TestAppContext) {
         superzed_keymap_test(cx);
-        let panels: [&[&str]; 3] = [
+        let panels: [&[&str]; 2] = [
             &["Workspace", "SuperzedSessions"],
-            &["Workspace", "SuperzedSources"],
             &["Workspace", "SuperzedSearch"],
         ];
         for stack in panels {
@@ -8517,17 +8513,6 @@ mod tests {
         assert_eq!(superzed_resolve(cx, "cmd-enter", &prompt).as_deref(), Some("menu::Confirm"));
         assert_eq!(superzed_resolve(cx, "tab", &prompt).as_deref(), Some("menu::SelectNext"));
         assert_eq!(superzed_resolve(cx, "shift-tab", &prompt).as_deref(), Some("menu::SelectPrevious"));
-        assert_eq!(superzed_resolve(cx, "enter", &line).as_deref(), Some("menu::Confirm"));
-        assert_eq!(superzed_resolve(cx, "cmd-enter", &line).as_deref(), Some("menu::Confirm"));
-    }
-
-    // superzed: form delle connessioni (vista Fonti) — tab tra i campi, invio e cmd-invio salvano
-    #[gpui::test]
-    fn test_superzed_connection_form_keys(cx: &mut TestAppContext) {
-        superzed_keymap_test(cx);
-        let line = ["Workspace", "SuperzedConnectionForm", "Editor mode=single_line"];
-        assert_eq!(superzed_resolve(cx, "tab", &line).as_deref(), Some("menu::SelectNext"));
-        assert_eq!(superzed_resolve(cx, "shift-tab", &line).as_deref(), Some("menu::SelectPrevious"));
         assert_eq!(superzed_resolve(cx, "enter", &line).as_deref(), Some("menu::Confirm"));
         assert_eq!(superzed_resolve(cx, "cmd-enter", &line).as_deref(), Some("menu::Confirm"));
     }
@@ -8561,8 +8546,6 @@ mod tests {
         assert_eq!(superzed_resolve(cx, "cmd-=", &editor).as_deref(), Some("zed::IncreaseBufferFontSize"));
         assert_eq!(superzed_resolve(cx, "ctrl-1", &editor).as_deref(), Some("superzed::ActivateProjectTab"));
         assert_eq!(superzed_resolve(cx, "cmd-2", &editor).as_deref(), Some("superzed::SidebarView"));
-        assert_eq!(superzed_resolve(cx, "cmd-5", &editor).as_deref(), Some("superzed::SidebarView"));
-        assert_eq!(superzed_resolve(cx, "cmd-6", &editor).as_deref(), Some("superzed::SidebarView"));
         // superzed: cmd-shift-w chiude la tab di progetto ovunque, non la finestra
         // (verifica manuale 2026-09-26: il binding globale di Zed vinceva sotto Workspace)
         for stack in [&editor[..], &canvas[..], &["Workspace", "Canvas", "Terminal"][..]] {

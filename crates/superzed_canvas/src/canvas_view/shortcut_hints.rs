@@ -216,7 +216,7 @@ fn catalog() -> Vec<(HintGroup, &'static str, bool, Box<dyn Action>)> {
         (Tabs, "Next project tab color", false, Box::new(a::CycleProjectTabColor)),
         (Tabs, "Close project tab", false, Box::new(a::CloseProjectTab)),
     ];
-    let views = ["Files", "Git", "Sessions", "Search", "Sources"];
+    let views = ["Files", "Git", "Sessions", "Search"];
     for (ix, name) in views.into_iter().enumerate() {
         list.push((Views, name, false, Box::new(a::SidebarView(ix + 1))));
     }

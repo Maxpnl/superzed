@@ -1,6 +1,6 @@
 //! Repo GitHub del progetto, letto dal remote `origin` della config di git.
 use std::path::{Path, PathBuf};
-use superzed_sources::github::PmConfig;
+use crate::gh::PmConfig;
 
 /// `owner/nome` da un URL di remote GitHub (scp-like, https o ssh); altri host o forme: `None`.
 pub fn parse_github_repo(url: &str) -> Option<String> {

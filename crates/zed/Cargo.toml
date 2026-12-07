@@ -205,8 +205,6 @@ superzed_canvas.workspace = true
 # superzed: notifiche (sottoprogetto 6)
 # superzed: account claude (sottoprogetto 3)
 superzed_accounts.workspace = true
-# superzed: fonti esterne (sottoprogetto 5A)
-superzed_sources.workspace = true
 # superzed: pipeline Fatto → GitHub (sottoprogetto 4)
 superzed_done.workspace = true
 # superzed: sessioni claude (2a)
