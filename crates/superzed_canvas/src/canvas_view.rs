@@ -3878,6 +3878,7 @@ fn idle_close_message(project: &str, titles: &[String], golden: usize, active: u
 mod tests {
     use super::*;
     use crate::test_support::{RecordingContent, init_test};
+    use superzed_done::test_support::FakeRunner;
     use gpui::{
         KeyBinding, Modifiers, MouseButton, PinchEvent, ScrollDelta, ScrollWheelEvent,
         TestAppContext, TouchPhase, VisualTestContext, WeakEntity, point, px, size,
