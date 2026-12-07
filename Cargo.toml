@@ -222,8 +222,6 @@ members = [
     "crates/superzed_sessions",
     # superzed: account claude, quote e scheduler (sottoprogetto 3)
     "crates/superzed_accounts",
-    # superzed: fonti esterne (sottoprogetto 5A)
-    "crates/superzed_sources",
     # superzed: pipeline Fatto → GitHub (sottoprogetto 4)
     "crates/superzed_done",
     "crates/sum_tree",
@@ -518,8 +516,6 @@ superzed_ipc = { path = "crates/superzed_ipc" }
 superzed_sessions = { path = "crates/superzed_sessions" }
 # superzed: account claude, quote e scheduler (sottoprogetto 3)
 superzed_accounts = { path = "crates/superzed_accounts" }
-# superzed: fonti esterne (sottoprogetto 5A)
-superzed_sources = { path = "crates/superzed_sources" }
 # superzed: pipeline Fatto → GitHub (sottoprogetto 4)
 superzed_done = { path = "crates/superzed_done" }
 sum_tree = { path = "crates/sum_tree" }

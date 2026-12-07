@@ -9,17 +9,17 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use superzed_sources::{RunError, RunOutput, Runner, augmented_path};
+use crate::runner::{RunError, RunOutput, Runner, augmented_path};
 
 pub const TRANSCRIPT_TAIL: u64 = 400 * 1024;
 pub const CLAUDE_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// `claude -p` puo' metterci minuti: stesso `run_process` delle fonti, timeout piu' lungo.
+/// `claude -p` puo' metterci minuti: stesso `run_process`, timeout piu' lungo.
 pub struct ClaudeProcessRunner;
 
 impl Runner for ClaudeProcessRunner {
     fn run(&self, program: &str, args: &[String], stdin: Option<String>) -> BoxFuture<'static, Result<RunOutput, RunError>> {
-        superzed_sources::runner::run_process(program, args, stdin, CLAUDE_TIMEOUT)
+        crate::runner::run_process(program, args, stdin, CLAUDE_TIMEOUT)
     }
 }
 
@@ -125,7 +125,7 @@ pub async fn headless_report(runner: Arc<dyn Runner>, argv: (String, Vec<String>
 mod tests {
     use super::*;
     use crate::test_support::{REPORT_JSON, SID, claude_output};
-    use superzed_sources::test_support::{FakeRunner, fail};
+    use crate::test_support::{FakeRunner, fail};
 
     fn pos(args: &[String], needle: &str) -> usize {
         args.iter().position(|a| a == needle).unwrap_or_else(|| panic!("{needle} assente in {args:?}"))
@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn headless_runs_claude_with_the_transcript_on_stdin() {
         let r = FakeRunner::new();
-        r.on("claude -p --output-format json", superzed_sources::test_support::ok(&claude_output(REPORT_JSON)));
+        r.on("claude -p --output-format json", crate::test_support::ok(&claude_output(REPORT_JSON)));
         let argv = claude_argv(None, Path::new("/Users/u"), Path::new("/tmp"), std::iter::empty(), None);
         let stdin = headless_stdin(SID, &[], "{\"t\":1}\n");
         let report = futures::executor::block_on(headless_report(r.clone(), argv.clone(), stdin, SID.into())).unwrap();

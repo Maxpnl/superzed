@@ -4,7 +4,6 @@ use crate::model::{CanvasModel, DockKind, MIN_NODE_HEIGHT, MIN_NODE_WIDTH, NodeF
 use crate::node::NodeContent;
 use crate::note_node::NoteNode;
 use crate::persistence::{self, LoadOutcome, NodeRecord, ProjectFile, TabRecord, ViewportRecord};
-use crate::source_node::{SourceNode, SourcePanelEvent, SourcePanelView};
 use crate::terminal_node::{self, TerminalNode};
 use crate::viewport::{self, Viewport, ZOOM_STEP};
 use collections::HashMap;
@@ -107,12 +106,12 @@ pub const NODE_COLORS: u8 = 8;
 const NOTE_SIZE: (f32, f32) = (320., 220.);
 const NOTE_MIN_SIZE: (f32, f32) = (120., 80.);
 
-/// Nodi che si ridimensionano dalla propria maniglia: note, chat, shell e fonti non
+/// Nodi che si ridimensionano dalla propria maniglia: note, chat e shell non
 /// agganciate (quelle agganciate prendono la dimensione dal contenitore, che ha la sua).
 fn free_resizable(frame: &NodeFrame) -> bool {
     match frame.kind {
         NodeKind::Note | NodeKind::Status => true,
-        NodeKind::Shell | NodeKind::Claude | NodeKind::Source => frame.dock.is_none(),
+        NodeKind::Shell | NodeKind::Claude => frame.dock.is_none(),
         NodeKind::Kanban => false,
     }
 }
@@ -124,8 +123,6 @@ fn min_free_size(kind: NodeKind) -> (f32, f32) {
     }
 }
 const KANBAN_SIZE: (f32, f32) = (960., 360.);
-/// Distanza fra un pannello di una fonte e la chat aperta da una sua riga.
-pub const BESIDE_GAP: f32 = 40.;
 /// Lato della maniglia del kanban (px di schermo, a ogni zoom) e quanto sporge fuori
 /// dal suo angolo.
 const KANBAN_GRIP: f32 = 20.;
@@ -281,13 +278,8 @@ pub struct CanvasView {
     /// definizione (`create_automation`).
     next_claude_automation: Option<crate::automation::AutomationDef>,
     /// Come `dock_next_claude`: la prossima chat claude nuova nasce in questo punto
-    /// (accanto al pannello di una fonte, `open_chat_beside`).
+    /// (`handoff`).
     next_claude_origin: Option<Point<f32>>,
-    /// Connessioni della vista Fonti usate dal progetto (project.json → `sources`).
-    project_sources: Vec<String>,
-    /// Spunte cambiate mentre project.json si caricava: `apply_file` sostituisce la lista,
-    /// `finish_load` le riapplica (in ordine).
-    pending_source_changes: Vec<(String, bool)>,
     /// Nodi di tipo sconosciuto letti da project.json: si riscrivono tali e quali.
     foreign_nodes: Vec<serde_json::Value>,
     /// Solo test: l'ora vista dalle automazioni.
@@ -336,7 +328,7 @@ pub struct CanvasView {
     /// Chat appena spostate: l'account di partenza resta nel titolo finche' il task non lo toglie.
     pub(crate) recent_switches: HashMap<NodeId, (SharedString, Task<()>)>,
     /// Lancia `git status` per il controllo finale di `commit_close` (finto nei test).
-    pub(crate) git_runner: Arc<dyn superzed_sources::runner::Runner>,
+    pub(crate) git_runner: Arc<dyn superzed_done::Runner>,
 }
 
 /// Dissolvenza della vista d'insieme: dall'ultima risposta, o dalla nascita se la chat non
@@ -394,8 +386,6 @@ impl CanvasView {
             status: Default::default(),
             next_claude_automation: None,
             next_claude_origin: None,
-            project_sources: Vec::new(),
-            pending_source_changes: Vec::new(),
             foreign_nodes: Vec::new(),
             #[cfg(test)]
             test_now: None,
@@ -418,7 +408,7 @@ impl CanvasView {
             handoffs: HashMap::default(),
             pending_switches: HashMap::default(),
             recent_switches: HashMap::default(),
-            git_runner: Arc::new(superzed_sources::runner::ProcessRunner),
+            git_runner: Arc::new(superzed_done::ProcessRunner),
         };
         // superzed: scheduler delle automazioni
         this._automation_ticker = cx.spawn(async move |this, cx| loop {
@@ -1250,76 +1240,6 @@ impl CanvasView {
         self.watch_note(id, &editor, cx);
         focus.focus(window, cx);
         id
-    }
-
-    /// Pannello di una fonte al centro della vista, con il focus.
-    pub fn new_source_panel(&mut self, connection: &str, window: &mut Window, cx: &mut Context<Self>) -> NodeId {
-        let root = self.project_root_path(cx);
-        let title = superzed_sources::ConnectionStore::global(cx)
-            .and_then(|s| s.read(cx).get(connection).map(|c| c.name.clone()))
-            .unwrap_or_else(|| connection.to_string());
-        let connection = connection.to_string();
-        let view = cx.new(|cx| SourcePanelView::new(connection, superzed_sources::Filter::new(), root, window, cx));
-        let (w, h) = crate::source_node::SOURCE_SIZE;
-        let id = self.add_node(NodeKind::Source, Box::new(SourceNode::new(view.clone())), size(w, h), title, cx);
-        self.watch_source(id, &view, window, cx);
-        self.focus_node(id, window, cx);
-        id
-    }
-
-    /// Eventi del pannello: filtro cambiato → salvataggio; "Apri chat" → chat accanto al
-    /// pannello o nel kanban. Il nodo si ritrova dalla vista (`renumber_node` puo' cambiarne l'id).
-    fn watch_source(&mut self, id: NodeId, view: &Entity<SourcePanelView>, window: &mut Window, cx: &mut Context<Self>) {
-        let sub = cx.subscribe_in(view, window, |this, view, event: &SourcePanelEvent, window, cx| match event {
-            SourcePanelEvent::FilterChanged => this.schedule_save(cx),
-            SourcePanelEvent::OpenChat { prompt, in_kanban: true } => {
-                this.new_claude_in_kanban_with_prompt(Some(prompt.clone()), window, cx);
-            }
-            SourcePanelEvent::OpenChat { prompt, in_kanban: false } => {
-                let node = this
-                    .contents
-                    .iter()
-                    .find(|(_, c)| c.view().entity_id() == view.entity_id())
-                    .map(|(id, _)| *id);
-                if let Some(node) = node {
-                    this.open_chat_beside(node, prompt.clone(), window, cx);
-                }
-            }
-        });
-        self.node_subscriptions.insert(id, sub);
-    }
-
-    /// Chat claude nuova (scheduler degli account) a destra del nodo, con il prompt.
-    pub fn open_chat_beside(&mut self, node: NodeId, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.next_claude_origin =
-            self.model.frame(node).map(|f| point(f.origin.x + f.size.width + BESIDE_GAP, f.origin.y));
-        self.open_new_claude(Some(&prompt), window, cx);
-        // se `open_terminal_with_spec` e' uscito prima di leggerlo, non resta acceso
-        self.next_claude_origin = None;
-    }
-
-    pub fn source_view(&self, id: NodeId) -> Option<Entity<SourcePanelView>> {
-        self.contents.get(&id)?.view().downcast::<SourcePanelView>().ok()
-    }
-
-    pub fn project_sources(&self) -> &[String] {
-        &self.project_sources
-    }
-
-    /// Spunta "usata da questo progetto" della vista Fonti.
-    pub fn set_project_source(&mut self, id: &str, used: bool, cx: &mut Context<Self>) {
-        // durante il caricamento il file sostituira' la lista: la modifica si riapplica dopo
-        // e si salva a fine caricamento (`schedule_save` qui non fa niente)
-        if self.persist.as_ref().is_some_and(|p| !p.loaded) {
-            self.pending_source_changes.retain(|(s, _)| s != id);
-            self.pending_source_changes.push((id.to_string(), used));
-            self.save_after_load = true;
-        }
-        if !toggle_source(&mut self.project_sources, id, used) {
-            return;
-        }
-        self.schedule_save(cx);
-        cx.notify();
     }
 
     /// Il kanban, se c'e' (uno per canvas): contiene le chat delle fasi e, nella prima
@@ -3224,9 +3144,6 @@ impl CanvasView {
         if cx.try_global::<DefaultContainers>().map_or(true, |d| d.0) {
             self.ensure_kanban(cx);
         }
-        for (id, used) in std::mem::take(&mut self.pending_source_changes) {
-            toggle_source(&mut self.project_sources, &id, used);
-        }
         if let Some(persist) = self.persist.as_mut() {
             persist.loaded = true;
         }
@@ -3274,7 +3191,6 @@ impl CanvasView {
         for record in &file.nodes {
             self.restore_node(record.to_frame(), &record.data, window, cx);
         }
-        self.project_sources = file.sources.clone();
         self.foreign_nodes = file.foreign_nodes.clone();
         if !self.foreign_nodes.is_empty() {
             self.warn(
@@ -3390,13 +3306,6 @@ impl CanvasView {
                 } else {
                     self.open_terminal(kind, Some(frame), data, window, cx);
                 }
-            }
-            NodeKind::Source => {
-                let (connection, filter) = crate::source_node::panel_data(data);
-                let root = self.project_root_path(cx);
-                let view = cx.new(|cx| SourcePanelView::new(connection, filter, root, window, cx));
-                self.watch_source(frame.id, &view, window, cx);
-                self.insert_restored_node(frame, Box::new(SourceNode::new(view)), cx);
             }
             NodeKind::Status => {
                 let node = crate::status_node::StatusNode::new(cx.entity().downgrade(), cx);
@@ -3666,7 +3575,6 @@ impl CanvasView {
                 .iter()
                 .map(|f| NodeRecord::from_frame(f, self.node_save_data(f.id, cx)))
                 .collect(),
-            sources: self.project_sources.clone(),
             foreign_nodes: self.foreign_nodes.clone(),
         }
     }
@@ -3966,24 +3874,11 @@ fn idle_close_message(project: &str, titles: &[String], golden: usize, active: u
     message
 }
 
-/// Aggiunge o toglie `id` dalle fonti del progetto; `false` se era gia' cosi'.
-fn toggle_source(sources: &mut Vec<String>, id: &str, used: bool) -> bool {
-    if sources.iter().any(|s| s == id) == used {
-        return false;
-    }
-    if used {
-        sources.push(id.to_string());
-    } else {
-        sources.retain(|s| s != id);
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{RecordingContent, init_test};
-    use superzed_sources::test_support::{FakeRunner, github_connections, github_runner};
+    use superzed_done::test_support::FakeRunner;
     use gpui::{
         KeyBinding, Modifiers, MouseButton, PinchEvent, ScrollDelta, ScrollEvent,
         TestAppContext, TouchPhase, VisualTestContext, WeakEntity, point, px, size,
@@ -7185,7 +7080,7 @@ mod tests {
         cx.run_until_parked();
         let id = canvas.read_with(cx, |c, _| *c.terminals.keys().next().unwrap());
         let git = FakeRunner::new();
-        git.on("status", superzed_sources::test_support::ok(""));
+        git.on("status", superzed_done::test_support::ok(""));
         let file = crate::UncommittedFile { path: "/repo/a.rs".into(), repo_root: "/repo".into(), display: "a.rs".into() };
         canvas.update_in(cx, |c, window, cx| {
             c.git_runner = git.clone();
@@ -7233,7 +7128,7 @@ mod tests {
         cx.run_until_parked();
         let id = canvas.read_with(cx, |c, _| *c.terminals.keys().next().unwrap());
         let git = FakeRunner::new();
-        git.on("status", superzed_sources::test_support::ok(git_stdout));
+        git.on("status", superzed_done::test_support::ok(git_stdout));
         let file = crate::UncommittedFile { path: "/repo/a.rs".into(), repo_root: "/repo".into(), display: "a.rs".into() };
         canvas.update(cx, |c, _| {
             c.git_runner = git.clone();
@@ -8548,7 +8443,7 @@ mod tests {
         assert_centered(&canvas, f.origin, f.size, cx);
     }
 
-    // un nodo libero che non e' una nota (qui una fonte) si ridimensiona trascinando la
+    // un nodo libero che non e' una nota (qui lo stato) si ridimensiona trascinando la
     // maniglia nel suo angolo, senza scendere sotto il minimo del modello
     #[gpui::test]
     fn free_nodes_resize_from_their_grip(cx: &mut TestAppContext) {
@@ -8556,7 +8451,7 @@ mod tests {
         let content = cx.update(|_, cx| RecordingContent::new(cx));
         canvas.update(cx, |c, cx| {
             c.viewport.zoom = 1.0;
-            c.insert_restored_node(NodeFrame { kind: NodeKind::Source, ..frame(1, 100., 100.) }, Box::new(content), cx)
+            c.insert_restored_node(NodeFrame { kind: NodeKind::Status, ..frame(1, 100., 100.) }, Box::new(content), cx)
         });
         redraw(cx);
         let grip = cx.debug_bounds("superzed-node-resize-1").expect("nodo libero con la maniglia").center();
@@ -9573,94 +9468,6 @@ mod tests {
         close_all(&canvas, cx);
     }
 
-    // Sottoprogetto 5A: connessioni finte (prima del workspace, cosi' anche i restore le vedono).
-    pub(super) fn with_sources(cx: &mut TestAppContext, runner: Arc<FakeRunner>, connections: serde_json::Value) -> (Entity<superzed_sources::ConnectionStore>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("connections.json");
-        std::fs::write(&path, connections.to_string()).unwrap();
-        let deps = superzed_sources::test_support::deps(runner, http_client::FakeHttpClient::with_404_response());
-        let store = cx.update(|cx| superzed_sources::init_test(cx, path, deps));
-        (store, dir)
-    }
-
-    fn source_ids(canvas: &Entity<CanvasView>, node: NodeId, cx: &mut VisualTestContext) -> Vec<String> {
-        let view = canvas.read_with(cx, |c, _| c.source_view(node).unwrap());
-        view.read_with(cx, |v, _| v.rows().iter().map(|r| r.id.clone()).collect())
-    }
-
-    #[gpui::test]
-    async fn source_panels_are_created_saved_and_restored(cx: &mut TestAppContext) {
-        let (_store, _dir) = with_sources(cx, github_runner(), github_connections());
-        let (_ws, canvas, fs, cx) = workspace_with_repo(cx, json!({})).await;
-        let id = canvas.update_in(cx, |c, window, cx| c.new_source_panel("gh", window, cx));
-        cx.run_until_parked();
-        let frame = frame_of(&canvas, id, cx);
-        assert_eq!((frame.kind, frame.title.as_str()), (NodeKind::Source, "acme-app"));
-        assert_eq!(frame.size, size(crate::source_node::SOURCE_SIZE.0, crate::source_node::SOURCE_SIZE.1));
-        assert_eq!(source_ids(&canvas, id, cx)[0], "acme/acme_app#2");
-        let view = canvas.read_with(cx, |c, _| c.source_view(id).unwrap());
-        view.update(cx, |v, cx| v.set_choice("block", "blocker", cx));
-        cx.executor().advance_clock(SAVE_DEBOUNCE);
-        cx.run_until_parked();
-        let file = saved(&fs).await;
-        let record = file.nodes.iter().find(|n| n.kind == NodeKind::Source).unwrap();
-        assert_eq!(record.data, json!({"connection": "gh", "filter": {"block": "blocker"}}));
-        redraw(cx);
-        assert!(cx.debug_bounds("superzed-source-row-0").is_some());
-    }
-
-    #[gpui::test]
-    async fn a_saved_source_panel_comes_back_with_its_filter(cx: &mut TestAppContext) {
-        let (_store, _dir) = with_sources(cx, github_runner(), github_connections());
-        let file = project_json(json!([{ "id": 7, "kind": "source", "origin": [0.0, 0.0], "size": [560.0, 440.0],
-            "title": "acme-app", "data": {"connection": "gh", "filter": {"block": "blocker"}} }]));
-        let (_ws, canvas, _fs, cx) = workspace_with_repo(cx, json!({ ".superzed": { "project.json": file } })).await;
-        cx.run_until_parked();
-        assert_eq!(source_ids(&canvas, NodeId(7), cx), ["acme/acme_app#2"]);
-        assert_eq!(canvas.read_with(cx, |c, cx| c.node_save_data(NodeId(7), cx)), json!({"connection": "gh", "filter": {"block": "blocker"}}));
-    }
-
-    #[gpui::test]
-    async fn open_chat_from_a_panel_row_opens_a_claude_chat_beside_it(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let (_store, _dir) = with_sources(cx, github_runner(), github_connections());
-        let (_ws, canvas, _fs, cx) = workspace_with_repo(cx, json!({})).await;
-        let panel = canvas.update_in(cx, |c, window, cx| {
-            c.test_claude_pty = Some(zsh_spec());
-            c.new_source_panel("gh", window, cx)
-        });
-        cx.run_until_parked();
-        let view = canvas.read_with(cx, |c, _| c.source_view(panel).unwrap());
-        view.update(cx, |v, cx| v.open_chat(0, false, cx));
-        cx.run_until_parked();
-        let cmd = canvas.read_with(cx, |c, _| c.last_claude_command().unwrap().to_string());
-        assert!(cmd.contains("Elemento dalla fonte «acme-app»") && cmd.contains("Annullamento fattura"), "{cmd}");
-        let p = frame_of(&canvas, panel, cx);
-        let chat = canvas.read_with(cx, |c, _| c.model().frames().iter().find(|f| f.kind == NodeKind::Claude).cloned().unwrap());
-        assert_eq!(chat.origin, point(p.origin.x + p.size.width + BESIDE_GAP, p.origin.y), "accanto al pannello");
-        assert_eq!(chat.dock, None);
-        close_all(&canvas, cx);
-    }
-
-    #[gpui::test]
-    async fn open_chat_in_kanban_from_a_panel_row_lands_in_new(cx: &mut TestAppContext) {
-        let (_store, _dir) = with_sources(cx, github_runner(), github_connections());
-        let (canvas, _kanban, _chats, cx) = kanban_with_claude_chats(0, cx).await;
-        let panel = canvas.update_in(cx, |c, window, cx| {
-            c.test_claude_pty = Some(zsh_spec());
-            c.new_source_panel("gh", window, cx)
-        });
-        cx.run_until_parked();
-        let view = canvas.read_with(cx, |c, _| c.source_view(panel).unwrap());
-        view.update(cx, |v, cx| v.open_chat(0, true, cx));
-        cx.run_until_parked();
-        let docked = canvas.read_with(cx, |c, cx| c.docked_chats(cx));
-        assert_eq!(docked.len(), 1);
-        assert_eq!(docked[0].1, superzed_sessions::Phase::New);
-        assert!(canvas.read_with(cx, |c, _| c.last_claude_command().unwrap().contains("Annullamento fattura")));
-        close_all(&canvas, cx);
-    }
-
     // Review Focus 3
     #[gpui::test]
     async fn unknown_node_kinds_are_kept_and_do_not_block_the_load(cx: &mut TestAppContext) {
@@ -9680,80 +9487,5 @@ mod tests {
         let file = saved(&fs).await;
         assert_eq!(file.nodes.iter().map(|n| n.id).collect::<Vec<_>>(), [5, 10]);
         assert_eq!(file.foreign_nodes, vec![json!({ "id": 9, "kind": "lavagna", "origin": [0.0, 0.0], "size": [10.0, 10.0], "title": "futuro", "data": { "k": 1 }, "extra": true })]);
-    }
-
-    #[gpui::test]
-    async fn project_sources_are_saved_in_project_json(cx: &mut TestAppContext) {
-        let file = project_json(json!([])).replace("\"nodes\"", "\"sources\":[\"hx\"],\"nodes\"");
-        let (_ws, canvas, fs, cx) = workspace_with_repo(cx, json!({ ".superzed": { "project.json": file } })).await;
-        assert_eq!(canvas.read_with(cx, |c, _| c.project_sources().to_vec()), ["hx"]);
-        canvas.update(cx, |c, cx| {
-            c.set_project_source("gh", true, cx);
-            c.set_project_source("hx", false, cx);
-            c.set_project_source("gh", true, cx);
-        });
-        cx.executor().advance_clock(SAVE_DEBOUNCE);
-        cx.run_until_parked();
-        assert_eq!(saved(&fs).await.sources, ["gh"]);
-    }
-
-    // la spunta della vista Fonti prima che project.json sia caricato non si perde
-    #[gpui::test]
-    async fn project_sources_changed_during_load_survive_it(cx: &mut TestAppContext) {
-        let (_ws, canvas, fs, cx) = workspace_with_repo(cx, json!({})).await;
-        let file = parse_project_file(r#"{"version":1,"sources":["hx","zb"],"nodes":[]}"#).unwrap();
-        canvas.update_in(cx, |c, window, cx| {
-            c.persist.as_mut().unwrap().loaded = false;
-            c.set_project_source("gh", true, cx);
-            c.set_project_source("zb", false, cx);
-            c.finish_load(LoadOutcome::Loaded(file), window, cx);
-        });
-        assert_eq!(canvas.read_with(cx, |c, _| c.project_sources().to_vec()), ["hx", "gh"]);
-        cx.executor().advance_clock(SAVE_DEBOUNCE);
-        cx.run_until_parked();
-        assert_eq!(saved(&fs).await.sources, ["hx", "gh"], "salvato a fine caricamento");
-    }
-
-    #[gpui::test]
-    async fn new_source_panel_asks_for_the_connection(cx: &mut TestAppContext) {
-        let (_empty, _dir0) = with_sources(cx, github_runner(), json!({"version": 1, "connections": []}));
-        let (workspace, canvas, _fs, cx) = workspace_with_repo(cx, json!({})).await;
-        cx.update(|_, cx| {
-            menu::init();
-            cx.bind_keys([
-                gpui::KeyBinding::new("down", menu::SelectNext, None),
-                gpui::KeyBinding::new("enter", menu::Confirm, None),
-            ]);
-        });
-        // nessuna fonte configurata: un avviso, nessun modale
-        canvas.update_in(cx, |c, window, cx| window.focus(&c.focus_handle, cx));
-        cx.dispatch_action(crate::source_picker::NewSourcePanel);
-        cx.run_until_parked();
-        workspace.read_with(cx, |ws, _| {
-            assert!(ws.has_notification(&NotificationId::named("superzed-no-sources".into())))
-        });
-        let connections = json!({"version": 1, "connections": [
-            {"id": "gh", "name": "acme-app", "kind": "github", "config": {"owner": "acme", "project_number": 3, "repo": "acme/acme_app"}},
-            {"id": "zb", "name": "zabbix", "kind": "zabbix", "config": {"url": "https://zabbix.example"}},
-            {"id": "t", "name": "box", "kind": "ssh_tunnel", "config": {"host": "box", "forwards": [{"remote_host": "localhost", "remote_port": 8123}]}}
-        ]});
-        let (store, _dir) = with_sources(cx, github_runner(), connections);
-        canvas.update(cx, |c, cx| c.set_project_source("zb", true, cx));
-        let choices = cx.update(|_, cx| crate::source_picker::source_choices(store.read(cx), canvas.read(cx).project_sources()));
-        assert_eq!(choices.iter().map(|c| (c.id.as_str(), c.in_project)).collect::<Vec<_>>(), [("zb", true), ("gh", false)], "il tunnel non e' una fonte");
-        canvas.update_in(cx, |c, window, cx| window.focus(&c.focus_handle, cx));
-        cx.dispatch_action(crate::source_picker::NewSourcePanel);
-        cx.run_until_parked();
-        let modal = workspace
-            .read_with(cx, |ws, cx| ws.active_modal::<crate::source_picker::SourcePickerModal>(cx))
-            .expect("picker aperto");
-        assert_eq!(modal.read_with(cx, |m, _| m.selected_id().to_string()), "zb", "prima le fonti del progetto");
-        assert!(cx.debug_bounds("superzed-source-pick-gh").is_some());
-        cx.simulate_keystrokes("down enter");
-        cx.run_until_parked();
-        let panel = canvas
-            .read_with(cx, |c, _| c.model().frames().iter().find(|f| f.kind == NodeKind::Source).map(|f| f.id))
-            .expect("pannello creato");
-        assert_eq!(canvas.read_with(cx, |c, cx| c.node_save_data(panel, cx))["connection"], "gh");
     }
 }

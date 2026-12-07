@@ -1065,9 +1065,9 @@ impl Render for SessionsPanel {
             groups
                 .into_iter()
                 .map(|mut group| {
-                    // con un filtro attivo i gruppi restano espansi, stessa regola del pannello
-                    // Sources: le righe che combaciano non devono restare nascoste sotto un
-                    // gruppo chiuso, senza toccare lo stato salvato di collassato/aperto.
+                    // con un filtro attivo i gruppi restano espansi: le righe che combaciano non
+                    // devono restare nascoste sotto un gruppo chiuso, senza toccare lo stato
+                    // salvato di collassato/aperto.
                     let open = group_is_open(self.collapsed.contains(&group.key), &query);
                     let header = self.render_group_header(&group, open, cx);
                     let mut rows = std::mem::take(&mut group.rows);

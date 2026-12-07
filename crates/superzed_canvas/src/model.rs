@@ -18,8 +18,6 @@ pub enum NodeKind {
     Shell,
     Claude,
     Kanban,
-    /// Pannello di una fonte (GitHub, HyperDX, Zabbix): `source_node`.
-    Source,
     /// Attese, worktree e chat del progetto: `status_node`, uno per canvas.
     Status,
 }
@@ -319,7 +317,6 @@ mod tests {
         let kanban_chat = add(NodeKind::Claude, "kanban");
         add(NodeKind::Shell, "sh");
         add(NodeKind::Note, "n");
-        add(NodeKind::Source, "src");
         m.frame_mut(golden).unwrap().golden = true;
         m.frame_mut(golden_active).unwrap().golden = true;
         m.frame_mut(automation).unwrap().dock = Some(DockKind::Automations);
@@ -393,7 +390,6 @@ mod tests {
     fn terminal_kinds() {
         assert!(NodeKind::Shell.is_terminal() && NodeKind::Claude.is_terminal());
         assert!(!NodeKind::Note.is_terminal());
-        assert!(!NodeKind::Source.is_terminal());
     }
 
     #[test]

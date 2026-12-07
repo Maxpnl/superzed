@@ -102,7 +102,7 @@ pub struct ActivateProjectTab(pub usize);
 #[action(namespace = superzed)]
 pub struct DeleteAccount(pub String);
 
-/// Mostra la vista n della sidebar: 1 file, 2 git, 3 sessioni, 4 ricerca, 5 fonti.
+/// Mostra la vista n della sidebar: 1 file, 2 git, 3 sessioni, 4 ricerca.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = superzed)]
 pub struct SidebarView(pub usize);

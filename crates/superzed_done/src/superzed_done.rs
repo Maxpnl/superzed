@@ -6,11 +6,13 @@ pub mod preview;
 pub mod repo;
 pub mod report;
 pub mod result;
+pub mod runner;
 pub mod waiting;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-pub use gh::{BLOCKER_LABEL, ensure_label, execute, marker, marker_query};
+pub use gh::{BLOCKER_LABEL, GH_MISSING, PmConfig, classify_gh_error, ensure_label, execute, marker, marker_query};
+pub use runner::{ProcessRunner, RunError, RunOutput, Runner, augmented_path};
 pub use repo::{config_for, parse_github_repo, repo_of};
 pub use preview::{
     Action, BODY_MAX_CHARS, InvalidField, IssueDraft, NewIssue, Preview, SUMMARY_KEY, SummaryEntry, TITLE_MAX_CHARS,
@@ -37,8 +39,6 @@ pub use headless::{
 
 use gpui::{App, Global};
 use std::{path::PathBuf, sync::Arc};
-use superzed_sources::github::PmConfig;
-use superzed_sources::{ProcessRunner, Runner};
 
 /// Esito di una scrittura: l'esito completo (anche delle scritture di prima), le voci di
 /// questa e l'eventuale errore di salvataggio.
@@ -107,7 +107,7 @@ pub fn init_test(cx: &mut App, gh: Arc<dyn Runner>, claude: Arc<dyn Runner>, roo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use superzed_sources::test_support::FakeRunner;
+    use crate::test_support::FakeRunner;
 
     #[gpui::test]
     fn init_test_installs_the_fakes_and_the_root(cx: &mut gpui::TestAppContext) {
@@ -134,7 +134,7 @@ mod tests {
             program: &str,
             args: &[String],
             stdin: Option<String>,
-        ) -> futures::future::BoxFuture<'static, Result<superzed_sources::RunOutput, superzed_sources::RunError>> {
+        ) -> futures::future::BoxFuture<'static, Result<crate::RunOutput, crate::RunError>> {
             if args.first().map(String::as_str) == Some("issue") && args.get(1).map(String::as_str) == Some("close") {
                 self.seen.lock().unwrap().push(RunResult::read(&self.path));
             }
@@ -153,7 +153,7 @@ mod tests {
         ensure_reports_dir(dir.path()).unwrap();
         let preview = Preview::from_report(&report, &RunResult::default());
         let spy = Arc::new(Spy { inner: write_runner(), path: path.clone(), seen: Default::default() });
-        let cfg = superzed_sources::github::PmConfig { owner: "acme".into(), project_number: 0, repo: "acme/acme_app".into(), stale_days: 0 };
+        let cfg = PmConfig { owner: "acme".into(), project_number: 0, repo: "acme/acme_app".into(), stale_days: 0 };
         let run = futures::executor::block_on(write_and_save(spy.clone(), cfg, &report, actions(&preview), RunResult::default(), path.clone()));
         let at_close = spy.seen.lock().unwrap()[0].clone();
         assert!(at_close.is_written("new:2"), "{at_close:?}");

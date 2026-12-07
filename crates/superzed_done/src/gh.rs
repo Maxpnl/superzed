@@ -6,8 +6,37 @@ use crate::report::safe_session_id;
 use crate::result::{FoundIssue, ItemReport};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
-use superzed_sources::github::{GH_MISSING, PmConfig, classify_gh_error};
-use superzed_sources::{RunError, Runner};
+use crate::runner::{RunError, Runner};
+
+pub const GH_MISSING: &str = "gh not found: install it with “brew install gh”, then run “gh auth login”";
+const GH_NOT_LOGGED: &str = "gh not logged in: run “gh auth login”";
+const GH_SCOPE: &str = "gh is missing the “project” scope: run “gh auth refresh -s project”";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PmConfig {
+    pub owner: String,
+    pub project_number: u32,
+    pub repo: String,
+    pub stale_days: u32,
+}
+
+pub fn classify_gh_error(stderr: &str, cfg: &PmConfig) -> String {
+    let s = stderr.to_lowercase();
+    if s.contains("gh auth login") || s.contains("not logged") {
+        return GH_NOT_LOGGED.into();
+    }
+    if s.contains("missing required scopes") || s.contains("read:project") || s.contains("insufficient_scopes") {
+        return GH_SCOPE.into();
+    }
+    if s.contains("could not resolve to a projectv2") || s.contains("could not resolve to an organization") || s.contains("could not resolve to a user") {
+        return format!("Project {} of “{}” not found", cfg.project_number, cfg.owner);
+    }
+    if s.contains("could not resolve to a repository") {
+        return format!("repository “{}” not found", cfg.repo);
+    }
+    let first = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("unknown error");
+    format!("gh: {}", first.chars().take(300).collect::<String>())
+}
 
 pub const BLOCKER_LABEL: &str = "blocker";
 const BLOCKER_LABEL_DESCRIPTION: &str = "Waiting on a person";
@@ -253,7 +282,7 @@ mod tests {
     use super::*;
     use crate::preview::IssueDraft;
     use crate::test_support::{CREATED_URL, SID, marker_hits, write_runner};
-    use superzed_sources::test_support::{FakeRunner, fail, ok};
+    use crate::test_support::{FakeRunner, fail, ok};
 
     fn cfg() -> PmConfig {
         PmConfig { owner: "acme".into(), project_number: 0, repo: "acme/acme_app".into(), stale_days: 0 }
@@ -425,7 +454,7 @@ mod tests {
     #[test]
     fn gh_missing_fails_everything() {
         let r = FakeRunner::new();
-        r.on("gh", Err(superzed_sources::RunError::NotFound("gh".into())));
+        r.on("gh", Err(RunError::NotFound("gh".into())));
         let close = Action::Close { key: "touched:12".into(), number: 12, comment: None };
         let out = run(&r, vec![close, draft(0, "x", false)], BTreeMap::new());
         assert!(out.iter().all(|o| o.result == Err(GH_MISSING.to_string())));
@@ -471,7 +500,7 @@ mod tests {
         assert_eq!(out.len(), 2);
         let seen = std::sync::Mutex::new(0);
         let r = FakeRunner::new();
-        r.on("gh", Err(superzed_sources::RunError::NotFound("gh".into())));
+        r.on("gh", Err(RunError::NotFound("gh".into())));
         let close = Action::Close { key: "touched:12".into(), number: 12, comment: None };
         futures::executor::block_on(execute(r, cfg(), SID.into(), vec![close], BTreeMap::new(), |_| *seen.lock().unwrap() += 1));
         assert_eq!(seen.into_inner().unwrap(), 1, "anche gli errori di tutto il giro");

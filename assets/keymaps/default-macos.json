@@ -1829,7 +1829,6 @@
       "cmd-2": ["superzed::SidebarView", 2],
       "cmd-3": ["superzed::SidebarView", 3],
       "cmd-4": ["superzed::SidebarView", 4],
-      "cmd-5": ["superzed::SidebarView", 5],
       "cmd-alt-k": "superzed::OpenKanban",
     },
   },
@@ -1872,16 +1871,6 @@
       "enter": "editor::Newline",
       "tab": "menu::SelectNext",
       "shift-tab": "menu::SelectPrevious",
-    },
-  },
-  // superzed: form delle connessioni (vista Fonti) — tab passa al campo dopo, cmd-invio salva
-  {
-    "context": "SuperzedConnectionForm > Editor",
-    "use_key_equivalents": true,
-    "bindings": {
-      "tab": "menu::SelectNext",
-      "shift-tab": "menu::SelectPrevious",
-      "cmd-enter": "menu::Confirm",
     },
   },
   // superzed: anteprima Fatto → GitHub — nel corpo delle issue invio va a capo; scrive solo il pulsante
@@ -1933,10 +1922,10 @@
     },
   },
   // superzed: cmd-alt-destra/sinistra cambiano area anche col focus in uno dei
-  // pannelli della sidebar (Sessioni, Fonti, Notifiche, Ricerca): un gestore lato
+  // pannelli della sidebar (Sessioni, Ricerca): un gestore lato
   // workspace (`superzed_canvas::init`) inoltra al canvas del progetto attivo.
   {
-    "context": "SuperzedSessions || SuperzedSources || SuperzedSearch",
+    "context": "SuperzedSessions || SuperzedSearch",
     "bindings": {
       "cmd-alt-right": "superzed::FocusNextArea",
       "cmd-alt-left": "superzed::FocusPreviousArea",
@@ -1997,7 +1986,6 @@
       "cmd-2": ["superzed::SidebarView", 2],
       "cmd-3": ["superzed::SidebarView", 3],
       "cmd-4": ["superzed::SidebarView", 4],
-      "cmd-5": ["superzed::SidebarView", 5],
     },
   },
   // superzed: in una nota lo zoom e' quello del canvas (tutto globale, niente zoom del

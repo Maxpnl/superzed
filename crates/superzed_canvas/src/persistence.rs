@@ -20,8 +20,6 @@ pub struct ProjectFile {
     pub editor_font_size: Option<f32>,
     pub tab: TabRecord,
     pub nodes: Vec<NodeRecord>,
-    /// Connessioni (vista Fonti) usate da questo progetto.
-    pub sources: Vec<String>,
     /// Nodi di un tipo che questa versione non conosce (versione futura o precedente):
     /// non si mostrano, si riscrivono tali e quali in coda a `nodes`.
     pub foreign_nodes: Vec<serde_json::Value>,
@@ -41,8 +39,6 @@ struct RawProjectFile {
     tab: TabRecord,
     #[serde(default)]
     nodes: Vec<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    sources: Vec<String>,
 }
 
 /// Record con un id numerico e un `kind` stringa che questa versione non conosce.
@@ -57,10 +53,10 @@ fn is_foreign_node(value: &serde_json::Value) -> bool {
             .is_some_and(|k| !known(k))
 }
 
-/// Il nodo Posta (Gmail) non esiste piu': tenerlo fra i `foreign_nodes` mostrerebbe a ogni
-/// apertura l'avviso dei nodi di tipo sconosciuto, quindi si scarta al caricamento.
+/// I nodi Posta (Gmail) e Fonti non esistono piu': tenerli fra i `foreign_nodes` mostrerebbe a
+/// ogni apertura l'avviso dei nodi di tipo sconosciuto, quindi si scartano al caricamento.
 fn is_removed_node(value: &serde_json::Value) -> bool {
-    value.get("kind").and_then(|k| k.as_str()) == Some("mail")
+    matches!(value.get("kind").and_then(|k| k.as_str()), Some("mail" | "source"))
 }
 
 /// La sezione Automazioni era un nodo a parte, sotto il kanban; ora e' la prima colonna
@@ -103,7 +99,6 @@ impl TryFrom<RawProjectFile> for ProjectFile {
             editor_font_size: raw.editor_font_size,
             tab: raw.tab,
             nodes,
-            sources: raw.sources,
             foreign_nodes,
         })
     }
@@ -124,7 +119,6 @@ impl From<ProjectFile> for RawProjectFile {
             editor_font_size: file.editor_font_size,
             tab: file.tab,
             nodes,
-            sources: file.sources,
         }
     }
 }
@@ -138,7 +132,6 @@ impl Default for ProjectFile {
             editor_font_size: None,
             tab: TabRecord::default(),
             nodes: Vec::new(),
-            sources: Vec::new(),
             foreign_nodes: Vec::new(),
         }
     }
@@ -346,7 +339,6 @@ mod tests {
             editor_font_size: Some(16.),
             tab: TabRecord { name: Some("app".into()), color: Some(4) },
             nodes: vec![NodeRecord::from_frame(&frame, json!({}))],
-            sources: vec!["gh".into()],
             foreign_nodes: vec![],
         }
     }
@@ -380,13 +372,15 @@ mod tests {
     }
 
     #[test]
-    fn source_nodes_and_project_sources() {
-        let file = parse_project_file(r#"{"version":1,"sources":["gh","hx"],"nodes":[
-            {"id":1,"kind":"source","origin":[0,0],"size":[560,440],"title":"app","data":{"connection":"gh","filter":{}}}]}"#).unwrap();
-        assert_eq!(file.nodes[0].kind, NodeKind::Source);
-        assert_eq!(file.sources, ["gh", "hx"]);
-        let empty = serde_json::to_string(&parse_project_file(r#"{"version":1}"#).unwrap()).unwrap();
-        assert!(!empty.contains("sources"), "omesso se vuoto: {empty}");
+    fn a_saved_source_node_and_the_project_sources_are_dropped() {
+        let text = r#"{"version":1,"sources":["gh","hx"],"nodes":[
+            {"id":5,"kind":"note","origin":[0,0],"size":[300,200],"title":"n","data":{"text":"ciao"}},
+            {"id":7,"kind":"source","origin":[0,0],"size":[560,440],"title":"app","data":{"connection":"gh","filter":{}}}]}"#;
+        let file = parse_project_file(text).unwrap();
+        assert_eq!(file.nodes.len(), 1);
+        assert!(file.foreign_nodes.is_empty());
+        let out = serde_json::to_string(&file).unwrap();
+        assert!(!out.contains("source") && !out.contains("\"gh\""), "{out}");
     }
 
     #[test]

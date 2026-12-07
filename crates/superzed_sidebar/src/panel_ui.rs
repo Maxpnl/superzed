@@ -1,4 +1,4 @@
-//! Pezzi condivisi dai pannelli della sidebar (Sessions, Sources): intestazione con
+//! Pezzi condivisi dai pannelli della sidebar (Sessions, Search): intestazione con
 //! titolo, totale e filtro, intestazione di gruppo con disclosure, pill e pallino di stato.
 use editor::Editor;
 use gpui::{AnyElement, App, ClickEvent, Div, ElementId, Entity, Focusable, FontWeight, Hsla, IntoElement, Stateful, Window, div};
