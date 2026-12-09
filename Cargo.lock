@@ -17839,6 +17839,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "collections",
+ "command_palette_hooks",
  "editor",
  "fs",
  "futures 0.3.34",

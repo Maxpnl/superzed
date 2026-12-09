@@ -1830,6 +1830,9 @@
       "cmd-3": ["superzed::SidebarView", 3],
       "cmd-4": ["superzed::SidebarView", 4],
       "cmd-alt-k": "superzed::OpenKanban",
+      // superzed: il pannello terminale di zed non c'e', i terminali si aprono dal canvas
+      "ctrl-`": null,
+      "ctrl-~": null,
     },
   },
   // superzed: ctrl-1…9 vincono su pane::ActivateItem (contesto Pane, piu' profondo di Workspace)

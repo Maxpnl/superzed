@@ -636,13 +636,15 @@
     // Whether to show the project host and name in the titlebar.
     "show_project_items": true,
     // Whether to show onboarding banners in the titlebar.
-    "show_onboarding_banner": true,
+    // superzed: niente banner di zed
+    "show_onboarding_banner": false,
     // Whether to show user picture in the titlebar.
     "show_user_picture": true,
     // Whether to show the user menu in the titlebar.
     "show_user_menu": true,
     // Whether to show the sign in button in the titlebar.
-    "show_sign_in": true,
+    // superzed: niente login a zed.dev
+    "show_sign_in": false,
     // Whether to show the menus in the titlebar.
     "show_menus": false,
     // Whether to open the menus in the titlebar on hover.
@@ -763,11 +765,13 @@
     // Whether to show line numbers in the gutter.
     "line_numbers": true,
     // Whether to show runnables buttons in the gutter.
-    "runnables": true,
+    // superzed: i task non si usano
+    "runnables": false,
     // Whether to show bookmarks in the gutter.
     "bookmarks": true,
     // Whether to show breakpoints in the gutter.
-    "breakpoints": true,
+    // superzed: il debugger non c'e'
+    "breakpoints": false,
     // Whether to show fold buttons in the gutter.
     "folds": true,
     // Minimum number of characters to reserve space for in the gutter.
@@ -1020,7 +1024,8 @@
   },
   "outline_panel": {
     // Whether to show the outline panel button in the status bar
-    "button": true,
+    // superzed: pannello non registrato
+    "button": false,
     // Default width of the outline panel.
     "default_width": 300,
     // Where to dock the outline panel. Can be 'left' or 'right'.
@@ -1086,7 +1091,8 @@
   },
   "collaboration_panel": {
     // Whether to show the collaboration panel button in the status bar.
-    "button": true,
+    // superzed: pannello non registrato
+    "button": false,
     // Where to dock the collaboration panel. Can be 'left' or 'right'.
     "dock": "right",
     // Default width of the collaboration panel.
@@ -1452,7 +1458,8 @@
     "auto_generate_thread_titles": true,
   },
   // Whether the screen sharing icon is shown in the os status bar.
-  "show_call_status_icon": true,
+  // superzed: niente chiamate di zed
+  "show_call_status_icon": false,
   // Whether to use language servers to provide code intelligence.
   "enable_language_server": true,
   // Whether to perform linked edits of associated ranges, if the language server supports it.
@@ -1759,7 +1766,8 @@
   // Whether to disable all AI features in Zed.
   //
   // Default: false
-  "disable_ai": false,
+  // superzed: l'AI di zed e' spenta, superzed usa claude nei terminali
+  "disable_ai": true,
   // Automatically update Zed. This setting may be ignored on Linux if
   // installed through a package manager.
   "auto_update": true,
@@ -1783,7 +1791,8 @@
   // Diagnostics configuration.
   "diagnostics": {
     // Whether to show the project diagnostics button in the status bar.
-    "button": true,
+    // superzed: pulsante nascosto
+    "button": false,
     // Whether to show warnings or not by default.
     //
     // Default: true
@@ -2204,7 +2213,8 @@
     // (shift-ctrl-click).
     "open_links_in_mouse_mode": true,
     // Whether to show the terminal button in the status bar
-    "button": true,
+    // superzed: i terminali sono nel canvas, il pannello non e' registrato
+    "button": false,
     // Any key-value pairs added to this list will be added to the terminal's
     // environment. Use `:` to separate multiple values.
     "env": {
@@ -2841,7 +2851,8 @@
   // Common language server settings.
   "global_lsp_settings": {
     // Whether to show the LSP servers button in the status bar.
-    "button": true,
+    // superzed: pulsante nascosto
+    "button": false,
     // The maximum amount of time to wait for responses from language servers, in seconds.
     // A value of 0 will result in no timeout being applied.
     //
@@ -2890,7 +2901,8 @@
   },
   // Jupyter settings
   "jupyter": {
-    "enabled": true,
+    // superzed: niente REPL/notebook
+    "enabled": false,
     "kernel_selections": {},
     // Specify the language name as the key and the kernel name as the value.
     // "kernel_selections": {
@@ -3057,7 +3069,8 @@
     "default_height": 300,
     "log_dap_communications": true,
     "format_dap_log_messages": true,
-    "button": true,
+    // superzed: pannello non registrato
+    "button": false,
   },
   // Configures any number of settings profiles that are temporarily applied
   // when selected from `settings profile selector: toggle`.

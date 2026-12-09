@@ -33,7 +33,43 @@ use gpui::{App, AppContext as _, Context, Entity, Focusable as _, Window};
 use superzed_actions::{FocusCanvas, FocusEditor, NewNote};
 use workspace::Workspace;
 
+/// Gruppi di comandi di zed che superzed non usa: spariscono dalla palette. I pannelli
+/// di debugger, terminale, outline e collaborazione non sono nemmeno registrati
+/// (`crates/zed/src/zed.rs`), e REPL e AI si spengono dalle impostazioni di default.
+const HIDDEN_ZED_NAMESPACES: &[&str] = &[
+    "channel_modal",
+    "collab",
+    "collab_panel",
+    "console",
+    "debug_panel",
+    "debugger",
+    "feedback",
+    "highlights_tree_view",
+    "journal",
+    "new_process_modal",
+    "notebook",
+    "onboarding",
+    "outline_panel",
+    "remote_debug",
+    "syntax_tree_view",
+    "task",
+    "terminal_panel",
+    "variable_list",
+    "welcome",
+];
+
+fn hide_unused_zed_commands(cx: &mut App) {
+    command_palette_hooks::CommandPaletteFilter::update_global(cx, |filter, _| {
+        for namespace in HIDDEN_ZED_NAMESPACES {
+            filter.hide_namespace(*namespace);
+        }
+        // apre il pannello terminale, che non c'e'
+        filter.hide_action_types(&[std::any::TypeId::of::<workspace::NewTerminal>()]);
+    });
+}
+
 pub fn init(cx: &mut App) {
+    hide_unused_zed_commands(cx);
     // le attese del canale `wait`: le apre il canvas della chat
     cx.set_global(superzed_sessions::store::WaitRouter(crate::registry::route_wait));
     cx.set_global(workspace::superzed_tabs::RenameTabHook(rename_project_tab));
