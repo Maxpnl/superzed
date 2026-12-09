@@ -1766,8 +1766,7 @@
   // Whether to disable all AI features in Zed.
   //
   // Default: false
-  // superzed: l'AI di zed e' spenta, superzed usa claude nei terminali
-  "disable_ai": true,
+  "disable_ai": false,
   // Automatically update Zed. This setting may be ignored on Linux if
   // installed through a package manager.
   "auto_update": true,
