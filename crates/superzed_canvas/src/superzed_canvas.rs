@@ -61,7 +61,7 @@ const HIDDEN_ZED_NAMESPACES: &[&str] = &[
 fn hide_unused_zed_commands(cx: &mut App) {
     command_palette_hooks::CommandPaletteFilter::update_global(cx, |filter, _| {
         for namespace in HIDDEN_ZED_NAMESPACES {
-            filter.hide_namespace(*namespace);
+            filter.hide_namespace(namespace);
         }
         // apre il pannello terminale, che non c'e'
         filter.hide_action_types(&[std::any::TypeId::of::<workspace::NewTerminal>()]);
