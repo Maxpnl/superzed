@@ -111,6 +111,12 @@ pub const WAIT_RULE: &str = "Per segnalare un'attesa: `superzed-wait --on me --t
 
 const WAIT_CONTEXT_FILE: &str = "wait-context.sh";
 
+/// Nome dello script dei lock fra chat dello stesso repo, in `<dir>/bin`.
+pub const LOCK_SCRIPT: &str = "superzed-lock";
+
+/// Lock fra chat che lavorano nello stesso repo (lock per cartella, guardie git, coda dei lanci).
+const LOCK_SH: &str = include_str!("superzed-lock.sh");
+
 fn wait_context_script() -> String {
     format!(
         "#!/bin/sh\n# superzed: a SessionStart lo stdout dell'hook entra nel contesto della chat\ncat >/dev/null 2>&1\nif [ -n \"${{SUPERZED_NODE-}}\" ]; then\n  cat <<'SUPERZED_WAIT_RULE'\n{WAIT_RULE}\nSUPERZED_WAIT_RULE\nfi\nexit 0\n"
@@ -129,13 +135,38 @@ pub fn settings_json(dir: &Path) -> serde_json::Value {
     let dir = dir.to_string_lossy();
     let hook = format!("sh {} hook", shell_quote(&format!("{dir}/hook.sh")));
     let mut hooks = serde_json::Map::new();
+    let lock = |sub: &str, timeout: u32| {
+        serde_json::json!({
+            "type": "command",
+            "command": format!("/bin/bash {} {sub}", shell_quote(&format!("{dir}/bin/{LOCK_SCRIPT}"))),
+            "timeout": timeout,
+        })
+    };
     for event in HOOK_EVENTS {
         let mut commands = vec![serde_json::json!({ "type": "command", "command": hook })];
         if *event == "SessionStart" {
             let wait_context = format!("sh {}", shell_quote(&format!("{dir}/{WAIT_CONTEXT_FILE}")));
             commands.push(serde_json::json!({ "type": "command", "command": wait_context }));
+            commands.push(lock("hook-session-start", 10));
         }
-        hooks.insert(event.to_string(), serde_json::json!([{ "hooks": commands }]));
+        if *event == "SessionEnd" {
+            commands.push(lock("hook-session-end", 10));
+        }
+        let mut groups = vec![serde_json::json!({ "hooks": commands })];
+        match *event {
+            "PreToolUse" => {
+                groups.push(serde_json::json!({ "matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [lock("hook-edit", 10)] }));
+                // la coda dei lanci aspetta fino a 480 s: il timeout dell'hook deve restare sopra
+                groups.push(serde_json::json!({ "matcher": "Bash", "hooks": [lock("hook-bash-pre", 540)] }));
+            }
+            // un comando fallito (test rossi, interrotto) arriva su PostToolUseFailure: anche lì
+            // il lancio lascia il suo lock, o la coda resta ferma fino alla scadenza
+            "PostToolUse" | "PostToolUseFailure" => {
+                groups.push(serde_json::json!({ "matcher": "Bash", "hooks": [lock("hook-bash-post", 10)] }))
+            }
+            _ => {}
+        }
+        hooks.insert(event.to_string(), serde_json::Value::Array(groups));
     }
     serde_json::json!({
         "hooks": hooks,
@@ -153,7 +184,7 @@ fn write_if_changed(path: &Path, content: &str) -> anyhow::Result<()> {
     std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Scrive i file degli hook in `dir` e `dir/bin/superzed-wait`; ritorna il path di `settings.json`.
+/// Scrive i file degli hook in `dir` e gli script in `dir/bin`; ritorna il path di `settings.json`.
 pub fn write_hook_files(dir: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     write_if_changed(&dir.join("hook.sh"), HOOK_SH)?;
@@ -167,11 +198,15 @@ pub fn write_hook_files(dir: &Path) -> anyhow::Result<PathBuf> {
     }
     let wait = bin.join(WAIT_SCRIPT);
     write_if_changed(&wait, WAIT_SH)?;
+    let lock = bin.join(LOCK_SCRIPT);
+    write_if_changed(&lock, LOCK_SH)?;
     write_if_changed(&dir.join(WAIT_CONTEXT_FILE), &wait_context_script())?;
     // sempre, anche se il contenuto non e' cambiato: claude li esegue per nome dal PATH
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&wait, std::fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("permissions of {}", wait.display()))?;
+    for script in [&wait, &lock] {
+        std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("permissions of {}", script.display()))?;
+    }
     let settings = dir.join("settings.json");
     write_if_changed(&settings, &serde_json::to_string_pretty(&settings_json(dir))?)?;
     Ok(settings)
@@ -415,7 +450,7 @@ mod tests {
         write_hook_files(dir.path()).unwrap();
         let settings = settings_json(dir.path());
         let start = settings["hooks"]["SessionStart"][0]["hooks"].as_array().unwrap();
-        assert_eq!(start.len(), 2);
+        assert_eq!(start.len(), 3, "inoltro, regola delle attese, lock");
         assert!(start[1]["command"].as_str().unwrap().contains("wait-context.sh"));
         assert_eq!(settings["hooks"]["Stop"][0]["hooks"].as_array().unwrap().len(), 1);
         let script = dir.path().join("wait-context.sh");
@@ -425,5 +460,141 @@ mod tests {
         let out = run_args(&script, &[], &[], "{}");
         assert!(out.status.success() && out.stdout.is_empty(), "fuori da un nodo non stampa niente");
         assert!(WAIT_RULE.contains("superzed-wait --on me --title") && WAIT_RULE.contains("gh issue close"));
+    }
+
+    #[test]
+    fn settings_json_wires_the_session_locks() {
+        let v = settings_json(Path::new("/data/claude"));
+        let lock = |sub: &str| format!("/bin/bash '/data/claude/bin/superzed-lock' {sub}");
+        let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 3);
+        assert_eq!(pre[1]["matcher"], "Edit|Write|MultiEdit|NotebookEdit");
+        assert_eq!(pre[1]["hooks"][0]["command"], lock("hook-edit"));
+        assert_eq!(pre[2]["matcher"], "Bash");
+        assert_eq!(pre[2]["hooks"][0]["command"], lock("hook-bash-pre"));
+        assert!(pre[2]["hooks"][0]["timeout"].as_u64().unwrap() > 480, "la coda dei lanci aspetta fino a 480 s");
+        assert_eq!(v["hooks"]["PostToolUse"][1]["hooks"][0]["command"], lock("hook-bash-post"));
+        assert_eq!(v["hooks"]["PostToolUseFailure"][1]["hooks"][0]["command"], lock("hook-bash-post"));
+        assert_eq!(v["hooks"]["SessionStart"][0]["hooks"][2]["command"], lock("hook-session-start"));
+        assert_eq!(v["hooks"]["SessionEnd"][0]["hooks"][1]["command"], lock("hook-session-end"));
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 1, "gli altri eventi restano solo inoltrati");
+    }
+
+    #[allow(clippy::disallowed_methods, reason="test sincrono su processi reali: non gira sull'executor di gpui")]
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[allow(clippy::disallowed_methods, reason="test sincrono su un processo reale: non gira sull'executor di gpui")]
+    fn lock(script: &Path, sub: &str, stdin: &serde_json::Value) -> String {
+        let mut child = Command::new("/bin/bash")
+            .arg(script)
+            .arg(sub)
+            .env_clear()
+            .env("PATH", LOCK_TEST_PATH)
+            .env("HOME", script.parent().unwrap())
+            .env("SUPERZED_LOCK_WAIT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{sub}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    const LOCK_TEST_PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
+
+    fn denied(out: &str) -> bool {
+        out.contains("\"permissionDecision\":\"deny\"")
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason="controlla che jq ci sia: test sincrono")]
+    fn lock_script_keeps_chats_apart() {
+        let found = |tool: &str| {
+            Command::new("/bin/sh")
+                .args(["-c", &format!("command -v {tool}")])
+                .env_clear()
+                .env("PATH", LOCK_TEST_PATH)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !found("jq") || !found("perl") {
+            eprintln!("jq o perl assenti: superzed-lock non ferma niente, test saltato");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        write_hook_files(dir.path()).unwrap();
+        let script = dir.path().join("bin").join(LOCK_SCRIPT);
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.rs"), "a").unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "init"]);
+        git(&repo, &["branch", "feat"]);
+        git(&repo, &["worktree", "add", "-q", ".worktrees/w", "-b", "wt"]);
+        let repo = repo.canonicalize().unwrap();
+        let r = repo.to_str().unwrap();
+        let edit = |sid: &str, file: &str| {
+            lock(&script, "hook-edit", &serde_json::json!({"session_id": sid, "cwd": r, "tool_input": {"file_path": format!("{r}/{file}")}}))
+        };
+        let bash = |sid: &str, cmd: &str| {
+            serde_json::json!({"session_id": sid, "cwd": r, "tool_input": {"command": cmd}})
+        };
+
+        // lock sulla cartella: la seconda chat viene fermata col nome di chi lo tiene
+        assert!(!denied(&edit("chat-a", "src/a.rs")));
+        assert!(!denied(&edit("chat-a", "src/a.rs")), "il proprio lock non ferma");
+        let out = edit("chat-b", "src/b.rs");
+        assert!(denied(&out) && out.contains("edit:src") && out.contains("chat-a"), "{out}");
+        assert!(!denied(&edit("chat-b", "docs/x.md")), "docs/ e i .md restano liberi");
+        assert!(!denied(&edit("chat-b", ".worktrees/w/src/a.rs")), "un worktree non prende lock");
+
+        // guardie git nel checkout principale
+        assert!(denied(&lock(&script, "hook-bash-pre", &bash("chat-b", "git checkout -b x"))));
+        assert!(denied(&lock(&script, "hook-bash-pre", &bash("chat-b", "git switch feat"))));
+        assert!(!denied(&lock(&script, "hook-bash-pre", &bash("chat-b", "git checkout main"))));
+        let in_worktree = format!("cd {r}/.worktrees/w && git checkout -b y");
+        assert!(!denied(&lock(&script, "hook-bash-pre", &bash("chat-b", &in_worktree))));
+        assert!(denied(&lock(&script, "hook-bash-pre", &bash("chat-b", "git stash"))));
+        assert!(denied(&lock(&script, "hook-bash-pre", &bash("chat-b", "git add -A"))));
+        assert!(!denied(&lock(&script, "hook-bash-pre", &bash("chat-b", "git add src/b.rs"))));
+        let mention = "git add src/b.rs && git commit -m 'avoid git add -A, cargo test passes'";
+        assert!(!denied(&lock(&script, "hook-bash-pre", &bash("chat-b", mention))), "il testo tra apici non conta");
+
+        // lanci pesanti uno alla volta; il lock si lascia a fine comando
+        assert!(!denied(&lock(&script, "hook-bash-pre", &bash("chat-a", "cargo test -p x"))));
+        assert!(denied(&lock(&script, "hook-bash-pre", &bash("chat-b", "cargo test"))));
+        lock(&script, "hook-bash-post", &bash("chat-a", "git status"));
+        assert!(denied(&lock(&script, "hook-bash-pre", &bash("chat-b", "cargo test"))), "un altro comando non libera la coda");
+        lock(&script, "hook-bash-post", &bash("chat-a", "cargo test -p x"));
+        assert!(!denied(&lock(&script, "hook-bash-pre", &bash("chat-b", "cargo test"))));
+
+        // a fine chat i lock si lasciano
+        lock(&script, "hook-session-end", &serde_json::json!({"session_id": "chat-a", "cwd": r}));
+        assert!(!denied(&edit("chat-b", "src/b.rs")));
+
+        // a inizio chat una riga solo se il checkout principale non è sul branch principale
+        let start = serde_json::json!({"session_id": "chat-c", "cwd": r});
+        assert_eq!(lock(&script, "hook-session-start", &start), "");
+        git(&repo, &["checkout", "-q", "feat"]);
+        assert!(lock(&script, "hook-session-start", &start).contains("«feat»"));
+        git(&repo, &["checkout", "-q", "main"]);
+
+        // .superzed/lock.conf con `off` spegne tutto
+        std::fs::create_dir_all(repo.join(".superzed")).unwrap();
+        std::fs::write(repo.join(".superzed/lock.conf"), "off\n").unwrap();
+        assert!(!denied(&edit("chat-d", "src/a.rs")));
+        assert!(!denied(&lock(&script, "hook-bash-pre", &bash("chat-d", "git switch feat"))));
     }
 }
