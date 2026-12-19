@@ -6,7 +6,8 @@
 #
 # Legge il registro <data>/build-dirs (workspace, cartella di build, cartella dei binari finali:
 # lo riempie superzed-lock) e per ogni cartella:
-#   - toglie le temporanee (superzed-temp/<nome>) ferme da più di 24 h;
+#   - toglie le temporanee (superzed-temp/<nome>) ferme da più di 24 h, e quelle che superzed-lock
+#     ha segnato scadute a fine chat;
 #   - se è gestita: la toglie quando il workspace non c'è più o quando nessuno compila da
 #     troppi giorni; se supera il tetto la riporta al 70%, prima le varianti superate dei crate
 #     del progetto, poi il resto dal più vecchio.
@@ -16,6 +17,10 @@
 # ed editor. A SessionEnd superzed-lock la lancia con --stacca.
 # Il percorso della cartella viene dalla configurazione di un repo: niente di ciò che si cancella
 # può passare da un collegamento simbolico e finire fuori da lì.
+# Le unità si riconoscono in due layout: fino a cargo 1.99 <profilo>/.fingerprint/<pacchetto>-<hash>
+# coi file in deps/ e build/, da cargo 1.100 <profilo>/build/<pacchetto>/<hash>/. Una cartella
+# con dentro qualcosa ma nessuna unità riconosciuta ha un layout che questo script non conosce:
+# non si tocca, perché senza date sembrerebbe ferma da sempre.
 use strict;
 use warnings;
 use Cwd ();
@@ -75,6 +80,15 @@ sub du_kb {
     my $line = <$pipe> // '';
     close $pipe;
     return $line =~ /^(\d+)/ ? $1 : 0;
+}
+
+# il peso che conta per il tetto: senza le temporanee, che hanno la loro scadenza. Contarle
+# farebbe tagliare tutto il progetto per una temporanea grande, senza mai scendere sotto.
+sub build_kb {
+    my ($build) = @_;
+    my $kb = du_kb($build);
+    $kb -= du_kb("$build/superzed-temp") if -d "$build/superzed-temp" && !-l "$build/superzed-temp";
+    return $kb > 0 ? $kb : 0;
 }
 
 sub human {
@@ -139,6 +153,9 @@ sub metadata {
         chdir $workspace or POSIX::_exit(1);
         # un giro di pulizia non deve far scaricare una toolchain
         $ENV{RUSTUP_AUTO_INSTALL} = '0';
+        # la pulizia eredita l'ambiente della chat che finisce: con una di queste impostata ogni
+        # workspace sembrerebbe compilare altrove, e la sua cartella vera un'orfana
+        delete @ENV{qw(CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR)};
         open STDERR, '>', '/dev/null';
         exec { $cargo } $cargo, qw(metadata --format-version 1 --no-deps --offline) or POSIX::_exit(127);
     }
@@ -207,7 +224,7 @@ sub not_cargo {
     return 'è un collegamento' if -l $build;
     return 'non ha il CACHEDIR.TAG di cargo' unless has_cargo_tag($build);
     for my $name (children($build)) {
-        next if $name =~ /^(CACHEDIR\.TAG|\.rustc_info\.json|\.rustdoc_fingerprint\.json|\.DS_Store|superzed-temp|tmp)$/;
+        next if $name =~ /^(CACHEDIR\.TAG|\.rustc_info\.json|\.rustdoc_fingerprint\.json|\.future-incompat-report\.json|\.metabuild|package|\.DS_Store|superzed-temp|tmp)$/;
         my $dir = "$build/$name";
         next if plain_dir($dir) && (is_profile($dir) || grep { plain_dir("$dir/$_") && is_profile("$dir/$_") } children($dir));
         return "contiene altro ($name)";
@@ -223,7 +240,12 @@ sub temps {
     return () unless plain_dir("$build/superzed-temp") && has_cargo_tag($build);
     for my $name (sort(children("$build/superzed-temp"))) {
         my $dir = "$build/superzed-temp/$name";
-        next unless plain_dir($dir) && -f "$dir/info" && !-l "$dir/info";
+        next unless plain_dir($dir) && !-l "$dir/info";
+        # senza `info` (una cancellazione interrotta a metà) resta in vista e scade dalla sua data
+        if (!-f "$dir/info") {
+            push @found, { dir => $dir, name => $name, chat => '', why => 'senza info', used => mtime($dir) };
+            next;
+        }
         open(my $info, '<', "$dir/info") or next;
         chomp(my @lines = <$info>);
         close $info;
@@ -232,15 +254,12 @@ sub temps {
     return @found;
 }
 
-# la data dell'ultima build: quella dell'unità più recente
+# la data dell'ultima build: quella dell'unità più recente (0 se non ce ne sono)
 sub last_build {
     my ($build) = @_;
     my $newest = 0;
-    for my $profile (profiles($build)) {
-        for my $name (children("$profile/.fingerprint")) {
-            my $time = newest_inside("$profile/.fingerprint/$name");
-            $newest = $time if $time > $newest;
-        }
+    for my $unit (units($build, [])) {
+        $newest = $unit->{time} if $unit->{time} > $newest;
     }
     return $newest;
 }
@@ -253,6 +272,19 @@ sub last_use {
         $newest = $temp->{used} if $temp->{used} > $newest;
     }
     return $newest;
+}
+
+# c'è qualcosa nei profili ma nessuna unità riconosciuta: un layout di cargo che non conosciamo
+sub unknown_layout {
+    my ($build) = @_;
+    return 0 if units($build, []);
+    for my $profile (profiles($build)) {
+        for my $name (children($profile)) {
+            next if $name =~ /^(\.cargo-build-lock|\.cargo-lock|\.DS_Store)$/;
+            return 1 if !plain_dir("$profile/$name") || children("$profile/$name");
+        }
+    }
+    return 0;
 }
 
 sub read_registry {
@@ -299,7 +331,8 @@ sub list {
         print "$row->{workspace}\n";
         if ($why eq 'manca') { print "  $row->{build}  manca\n"; next }
         my $last = last_build($row->{build});
-        my $age = $last ? sprintf('ultima build %d giorni fa', ($now - $last) / 86400) : 'mai compilata';
+        my $age = $last ? sprintf('ultima build %d giorni fa', ($now - $last) / 86400)
+            : unknown_layout($row->{build}) ? 'layout di cargo non riconosciuto' : 'mai compilata';
         printf "  %s  %s  %s  %s\n", $row->{build}, human(du_kb($row->{build})), $age, $why ? "non gestita ($why)" : 'gestita';
         for my $temp (temps($row->{build})) {
             printf "  temporanea %s  chat %s  ferma da %d h  %s\n", $temp->{dir}, substr($temp->{chat}, 0, 8), ($now - $temp->{used}) / 3600, $temp->{why};
@@ -365,6 +398,18 @@ sub units {
             push @units, $unit;
             push @{ $groups{ join("\0", $profile, $package, @kinds) } }, $unit;
         }
+        for my $package (plain_dir("$profile/build") ? children("$profile/build") : ()) {
+            next unless plain_dir("$profile/build/$package");
+            for my $hash (children("$profile/build/$package")) {
+                my $dir = "$profile/build/$package/$hash";
+                next unless $hash =~ /^[0-9a-f]{16}$/ && plain_dir($dir) && plain_dir("$dir/fingerprint");
+                my @kinds = sort grep { !/^dep-/ && !/\.json$/ && $_ ne 'invoked.timestamp' } children("$dir/fingerprint");
+                (my $crate = $package) =~ tr/-/_/;
+                my $unit = { paths => [$dir], time => newest_inside("$dir/fingerprint") || mtime($dir), own => $own{$crate} ? 1 : 0 };
+                push @units, $unit;
+                push @{ $groups{ join("\0", $profile, $package, @kinds) } }, $unit;
+            }
+        }
         for my $name (plain_dir("$profile/incremental") ? children("$profile/incremental") : ()) {
             my $dir = "$profile/incremental/$name";
             (my $crate = $name) =~ s/-[0-9a-z]+$//;
@@ -400,7 +445,7 @@ sub cut {
                 remove_inside($path, $build);
             }
         }
-        $size = du_kb($build);
+        $size = build_kb($build);
         last if $size <= $goal;
     }
     note('taglio', $build, $workspace, human($before) . ' -> ' . human($size));
@@ -422,9 +467,20 @@ sub clean {
         mkdir $mutex or exit 0;
     }
     $have_mutex = 1;
-    exit 0 unless cargo_found();
 
     my ($rows, $other) = read_registry();
+    # prima di tutto e anche senza cargo: fra queste ci sono le temporanee della chat appena finita
+    my %swept;
+    for my $row (@$rows) {
+        next if $swept{ $row->{build} }++;
+        for my $temp (temps($row->{build})) {
+            next unless $now - $temp->{used} > $TEMP_TTL;
+            remove_inside($temp->{dir}, $row->{build});
+            note('temporanea', $temp->{dir}, $row->{workspace}, $temp->{chat} eq '' ? $temp->{why} : "chat " . substr($temp->{chat}, 0, 8) . ": $temp->{why}");
+        }
+    }
+    exit 0 unless cargo_found();
+
     my %seen_line = map { $_->{line} => 1 } @$rows;
     my @moved;
     for my $row (@$rows) {
@@ -433,20 +489,27 @@ sub clean {
         if (!defined $build) { $row->{unknown} = 1; next }
         $row->{packages} = $packages;
         if ($build ne $row->{build} || $target ne $row->{target}) {
-            push @moved, { workspace => $row->{workspace}, build => $row->{build}, target => $row->{target} } if $build ne $row->{build};
+            push @moved, { row => $row, build => $row->{build}, target => $row->{target} } if $build ne $row->{build};
             @$row{qw(build target)} = ($build, $target);
         }
     }
     my $owners = owners($rows);
 
-    my %swept;
-    for my $row (@$rows, @moved) {
-        next if $swept{ $row->{build} }++;
-        for my $temp (temps($row->{build})) {
-            next unless $now - $temp->{used} > $TEMP_TTL;
-            remove_inside($temp->{dir}, $row->{build});
-            note('temporanea', $temp->{dir}, $row->{workspace}, "chat " . substr($temp->{chat}, 0, 8) . ": $temp->{why}");
+    # la cartella vecchia di un workspace che ora compila altrove è un'orfana
+    for my $move (@moved) {
+        my ($row, $old) = ($move->{row}, $move->{build});
+        next unless -d $old && $old ne $move->{target} && !$owners->{$old};
+        next if not_cargo($old);
+        my ($cap) = limits($row->{workspace});
+        next unless defined $cap;
+        my $locks = temps($old) ? undef : cargo_locks($old);
+        if (!$locks) {
+            # una temporanea viva o una build in corso: la riga resta sulla cartella vecchia, così
+            # la temporanea resta valida e il prossimo giro ci riprova
+            @$row{qw(build target unknown)} = ($old, $move->{target}, 1);
+            next;
         }
+        remove_whole('orfana', $old, $row->{workspace});
     }
 
     my @kept;
@@ -469,22 +532,18 @@ sub clean {
         my $locks = cargo_locks($row->{build});
         if (!$locks) { note('saltata: cargo sta compilando', $row->{build}, $row->{workspace}); next }
         if ($gone) {
+            # una temporanea viva è di una chat che ci sta lavorando: l'orfana aspetta che scada
+            next if temps($row->{build});
             remove_whole('orfana', $row->{build}, $row->{workspace});
             pop @kept unless -e $row->{build};
+        } elsif (unknown_layout($row->{build})) {
+            note('saltata: nessuna unità di cargo riconosciuta', $row->{build}, $row->{workspace});
         } elsif ($now - last_use($row->{build}) > $days * 86400) {
             remove_whole('ferma', $row->{build}, $row->{workspace});
         } else {
-            my $size = du_kb($row->{build});
+            my $size = build_kb($row->{build});
             cut($row->{build}, $row->{workspace}, $row->{packages} // [], $cap, $size) if $size > $cap;
         }
-    }
-
-    # la cartella vecchia di un workspace che ora compila altrove è un'orfana
-    for my $row (@moved) {
-        next unless -d $row->{build} && $row->{build} ne $row->{target} && !$owners->{ $row->{build} };
-        next if not_cargo($row->{build});
-        my $locks = cargo_locks($row->{build}) or next;
-        remove_whole('orfana', $row->{build}, $row->{workspace});
     }
 
     # le righe aggiunte dagli hook mentre la pulizia girava non vanno perse

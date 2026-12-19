@@ -608,7 +608,13 @@ while [ "$dir" != "/" ] && [ ! -f "$dir/Cargo.toml" ]; do dir="$(dirname "$dir")
 [ -f "$dir/Cargo.toml" ] || { echo "error: could not find Cargo.toml" >&2; exit 101; }
 case "$1" in
   locate-project) echo "$dir/Cargo.toml" ;;
-  metadata) cat "$dir/fake-metadata.json" ;;
+  metadata)
+    # come il cargo vero, la variabile d'ambiente vince sulla configurazione del progetto
+    if [ -n "${CARGO_BUILD_BUILD_DIR-}" ]; then
+      jq -c --arg b "$CARGO_BUILD_BUILD_DIR" '.build_directory=$b' "$dir/fake-metadata.json"
+    else
+      cat "$dir/fake-metadata.json"
+    fi ;;
   *) exit 1 ;;
 esac
 "#;
@@ -810,6 +816,11 @@ esac
         }
         let out = pre(&repo, "CARGO_TARGET_DIR=\"/tmp/x y\" cargo build");
         assert!(denied(&out) && out.contains("senza apici"), "{out}");
+        // un --config tra apici non si puo' leggere: e' la forma che cargo chiede per un percorso
+        for cmd in ["cargo build --config 'build.target-dir=\"/tmp/x\"'", "cargo build --config=\"build.build-dir='/tmp/x'\""] {
+            let out = pre(&repo, cmd);
+            assert!(denied(&out) && out.contains("senza apici"), "{cmd}: {out}");
+        }
         for cmd in [
             "cargo build",
             "cargo build --target x86_64-unknown-linux-gnu",
@@ -817,6 +828,8 @@ esac
             "git commit -m 'drop CARGO_TARGET_DIR=/tmp/x'",
             "echo \"cargo build --target-dir /tmp/x\"",
             "rsync --target-dir /tmp/x a b",
+            "cargo build --config net.offline=true",
+            "git commit -m \"cargo build --config 'build.target-dir=x'\"",
         ] {
             assert!(!denied(&pre(&repo, cmd)), "{cmd}");
         }
@@ -878,14 +891,17 @@ esac
         let out = lock_in(&app, &script, &["build", "lascia", app.to_str().unwrap()], &env("chat-aaaa1111"));
         assert!(out.status.code() == Some(1) && app.join("Cargo.toml").exists(), "non e' una temporanea: {}", text(&out));
 
-        // a fine chat spariscono le temporanee della chat, non quelle delle altre
+        // a fine chat spariscono le temporanee della chat, non quelle delle altre (anche senza
+        // cargo: le toglie la pulizia staccata, prima di chiedere qualcosa a cargo)
         lock_in(&app, &script, &["build", "temp", "mine"], &env("chat-aaaa1111"));
         lock_in(&app, &script, &["build", "temp", "theirs"], &env("chat-bbbb2222"));
         let (mine, theirs) = (build.join("superzed-temp/chat-aaa-1"), build.join("superzed-temp/chat-bbb-1"));
         assert!(mine.exists() && theirs.exists());
         let end = serde_json::json!({"session_id": "chat-aaaa1111", "cwd": app});
         lock_run(&script, &["hook-session-end"], &[("SUPERZED_LOCK_CARGO", "/nonexistent/cargo")], &end.to_string());
-        assert!(!mine.exists() && theirs.exists());
+        wait_until("la temporanea della chat finita", || !mine.exists());
+        wait_until("la pulizia staccata finisce", || !data.join("build-clean.lock").exists());
+        assert!(theirs.exists());
 
         let out = lock_in(&app, &script, &["build", "temp", "x"], &[("SUPERZED_LOCK_CARGO", cargo.to_str().unwrap())]);
         assert_eq!(out.status.code(), Some(2), "senza id della chat: {}", text(&out));
@@ -1135,9 +1151,14 @@ esac
         let log = f.log();
         assert!(log.contains("\torfana\t") && log.contains("\tferma\t") && log.contains("\ttemporanea\t"), "{log}");
 
-        // il workspace ora compila altrove: la cartella vecchia e' un'orfana, la riga segue
+        // il workspace ora compila altrove: la cartella vecchia e' un'orfana, la riga segue. Ma
+        // finche' ci lavora una temporanea viva resta tutto com'era, e il giro dopo ci riprova
         let moved = f.data.join("build/ne/ww");
         workspace(&f.app, &moved, &f.target, &["acme-app"]);
+        f.clean(&[], &[]);
+        assert!(has_unit(p, "acme-app-1111111111111111") && live.exists());
+        assert!(f.registry().contains(&format!("{}\t{}\t", f.app.display(), f.build.display())), "{}", f.registry());
+        std::fs::remove_dir_all(&live).unwrap();
         f.clean(&[], &[]);
         assert!(!f.build.exists());
         assert!(f.registry().contains(&format!("{}\t{}\t", f.app.display(), moved.display())), "{}", f.registry());
@@ -1178,6 +1199,13 @@ esac
         fill(31 * DAY);
         f.clean(&[], &[]);
         assert!(!build.exists(), "ferma da 31 giorni con `build 1 30`");
+
+        // `build no` vale anche per la cartella vecchia di un workspace che ora compila altrove
+        fill(DAY);
+        conf("build no\n");
+        workspace(&krate, &f.data.join("build/cf/new"), &f.target, &["crate-x"]);
+        f.clean(&[], &[]);
+        assert!(old_unit());
     }
 
     #[test]
@@ -1250,6 +1278,172 @@ esac
         assert!(f.registry().contains("only\ttwo\n") && f.registry().contains("relative/path"), "le righe che non capisce restano");
     }
 
+    /// Un'unita' come la lascia cargo da 1.100: `<profilo>/build/<pacchetto>/<hash>/`.
+    fn unit_1_100(profile: &Path, package: &str, hash: &str, kind: &str, age: Duration, kb: usize) {
+        let dir = profile.join("build").join(package).join(hash);
+        let (fingerprint, out) = (dir.join("fingerprint"), dir.join("out"));
+        std::fs::create_dir_all(&fingerprint).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let rlib = out.join(format!("lib{}-{hash}.rlib", package.replace('-', "_")));
+        std::fs::write(&rlib, vec![1u8; kb * 1024]).unwrap();
+        set_age(&rlib, age);
+        for small in [fingerprint.join(kind), fingerprint.join(format!("{kind}.json")), fingerprint.join("invoked.timestamp")] {
+            std::fs::write(&small, "x").unwrap();
+            set_age(&small, age);
+        }
+        for path in [&fingerprint, &out, &dir] {
+            set_age(path, age);
+        }
+    }
+
+    // superzed fissa cargo 1.100, che ha cambiato il layout: una pulizia che non lo conosce vede
+    // una cartella senza date, cioe' «ferma da sempre», e la toglie a ogni fine chat.
+    #[test]
+    fn build_clean_reads_the_layout_of_cargo_1_100() {
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        let p = &f.profile;
+        let exists = |unit: &str| p.join("build").join(unit).exists();
+        unit_1_100(p, "serde", "aaaaaaaaaaaaaaaa", "lib-serde", 12 * DAY, 200);
+        unit_1_100(p, "acme-app", "1111111111111111", "lib-acme_app", 6 * DAY, 700);
+        unit_1_100(p, "acme-app", "2222222222222222", "lib-acme_app", DAY, 300);
+        unit_1_100(p, "acme-app", "4444444444444444", "test-lib-acme_app", 4 * DAY, 200);
+
+        f.clean(&[], &[]);
+        assert!(exists("acme-app/1111111111111111") && exists("serde/aaaaaaaaaaaaaaaa"), "sotto il tetto e recente: intatta");
+        assert_eq!(f.log(), "");
+
+        f.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "1300")]);
+        assert!(!exists("acme-app/1111111111111111"), "la variante superata cade per prima");
+        assert!(exists("acme-app/2222222222222222") && exists("acme-app/4444444444444444") && exists("serde/aaaaaaaaaaaaaaaa"));
+
+        let (_, idle) = f.add("idle_app", "build/id/le");
+        unit_1_100(&idle.join("debug"), "idle-app", "6666666666666666", "lib-idle_app", 15 * DAY, 100);
+        f.clean(&[], &[]);
+        assert!(!idle.exists() && f.build.exists(), "ferma da 15 giorni: via; quella di ieri resta");
+    }
+
+    #[test]
+    fn build_clean_leaves_an_unknown_layout_alone() {
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        let big = f.profile.join("units/acme-app-v9/big");
+        std::fs::create_dir_all(big.parent().unwrap()).unwrap();
+        std::fs::write(&big, vec![1u8; 1700 * 1024]).unwrap();
+        set_age(&big, 20 * DAY);
+        f.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "1000")]);
+        assert!(big.exists(), "oltre il tetto e senza date: non si tocca");
+        assert!(f.log().contains("saltata: nessuna unità di cargo riconosciuta"), "{}", f.log());
+        let list = String::from_utf8_lossy(&f.clean(&["--elenco"], &[]).stdout).into_owned();
+        assert!(list.contains("layout di cargo non riconosciuto"), "{list}");
+    }
+
+    // SessionEnd ha poco tempo: l'hook lascia i lock e segna le temporanee, la cancellazione
+    // (migliaia di file) la fa la pulizia staccata.
+    #[test]
+    fn session_end_releases_locks_first_and_leaves_temps_to_the_cleaner() {
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        git(&f.app, &["init", "-q"]);
+        let lock_script = f.data.join("bin").join(LOCK_SCRIPT);
+        let cargo = f.cargo.to_str().unwrap();
+        let run = |chat: &'static str, args: &[&str]| {
+            let out = lock_in(&f.app, &lock_script, args, &[("SUPERZED_LOCK_CARGO", cargo), ("CLAUDE_CODE_SESSION_ID", chat)]);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run("chat-aaaa1111", &["build", "temp", "review"]);
+        run("chat-bbbb2222", &["build", "temp", "other"]);
+        run("chat-aaaa1111", &["prendi", "edit:src", "prova"]);
+        assert!(run("chat-aaaa1111", &["elenco"]).contains("chat-aaa"));
+        let (mine, theirs) = (f.build.join("superzed-temp/chat-aaa-1"), f.build.join("superzed-temp/chat-bbb-1"));
+        std::fs::write(mine.join("payload"), "x").unwrap();
+
+        // un'altra pulizia sta girando: quella di questa fine chat non parte
+        let mutex = f.data.join("build-clean.lock");
+        std::fs::create_dir(&mutex).unwrap();
+        let end = serde_json::json!({"session_id": "chat-aaaa1111", "cwd": f.app});
+        lock_run(&lock_script, &["hook-session-end"], &[("SUPERZED_LOCK_CARGO", cargo)], &end.to_string());
+        assert!(!run("chat-bbbb2222", &["elenco"]).contains("chat-aaa"), "i lock della chat sono lasciati");
+        assert!(mine.join("payload").exists(), "l'hook non cancella");
+        assert!(run("chat-bbbb2222", &["build", "elenco"]).contains(mine.to_str().unwrap()), "segnata scaduta, ancora in vista");
+        std::fs::remove_dir(&mutex).unwrap();
+
+        // la pulizia staccata dall'hook puo' essere partita solo ora: chiunque delle due la tolga
+        f.clean(&[], &[]);
+        wait_until("la pulizia toglie quella della chat finita", || !mine.exists());
+        wait_until("la pulizia finisce", || !mutex.exists());
+        assert!(theirs.exists());
+
+        // una temporanea rimasta senza `info` (cancellazione interrotta) non sparisce dalla vista
+        std::fs::remove_file(theirs.join("info")).unwrap();
+        f.clean(&[], &[]);
+        assert!(theirs.exists() && run("chat-bbbb2222", &["build", "elenco"]).contains(theirs.to_str().unwrap()));
+        set_age(&theirs, 25 * HOUR);
+        f.clean(&[], &[]);
+        assert!(!theirs.exists(), "e scade dalla data della cartella");
+    }
+
+    // La pulizia eredita l'ambiente della chat che finisce: una variabile di cargo impostata li'
+    // non deve far sembrare che ogni workspace compili altrove (la sua cartella sarebbe un'orfana).
+    #[test]
+    fn build_dir_variables_of_the_chat_do_not_move_a_workspace() {
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        let p = &f.profile;
+        unit(p, "acme-app", "1111111111111111", "lib-acme_app", DAY, 100);
+        let elsewhere = f.data.join("elsewhere");
+        let chat_env = [("CARGO_BUILD_BUILD_DIR", elsewhere.to_str().unwrap()), ("CARGO_TARGET_DIR", elsewhere.to_str().unwrap())];
+        let row = format!("{}\t{}\t", f.app.display(), f.build.display());
+
+        f.clean(&[], &chat_env);
+        assert!(has_unit(p, "acme-app-1111111111111111") && f.registry().contains(&row), "{}", f.registry());
+
+        std::fs::write(f.data.join("build-dirs"), "").unwrap();
+        let lock_script = f.data.join("bin").join(LOCK_SCRIPT);
+        let mut env = vec![("SUPERZED_LOCK_CARGO", f.cargo.to_str().unwrap())];
+        env.extend(chat_env);
+        lock_run(&lock_script, &["hook-bash-post"], &env, &bash_input(&f.app, "chat-a", "cargo build").to_string());
+        assert!(f.registry().contains(&row), "il registro prende la cartella del progetto: {}", f.registry());
+    }
+
+    #[test]
+    fn build_clean_weighs_only_what_cargo_built_for_the_project() {
+        if lock_tools_missing() {
+            return;
+        }
+        // una temporanea piu' grande del tetto non fa tagliare le unita' del progetto
+        let f = CleanFixture::new();
+        let p = &f.profile;
+        unit(p, "acme-app", "1111111111111111", "lib-acme_app", 2 * DAY, 300);
+        unit(p, "acme-app", "2222222222222222", "lib-acme_app", DAY, 300);
+        let temp = f.build.join("superzed-temp/chat-ccc-1");
+        std::fs::create_dir_all(temp.join("debug")).unwrap();
+        std::fs::write(temp.join("info"), "chat-cccc3333\n1\nbig\n").unwrap();
+        std::fs::write(temp.join("debug/big"), vec![1u8; 3000 * 1024]).unwrap();
+        f.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "1000")]);
+        assert!(has_unit(p, "acme-app-1111111111111111") && has_unit(p, "acme-app-2222222222222222"));
+        assert!(temp.join("debug/big").exists());
+
+        // i file che cargo stesso mette in cima non rendono la cartella «altro»
+        let g = CleanFixture::new();
+        let p = &g.profile;
+        unit(p, "acme-app", "1111111111111111", "lib-acme_app", 6 * DAY, 1700);
+        unit(p, "acme-app", "2222222222222222", "lib-acme_app", DAY, 300);
+        std::fs::write(g.build.join(".future-incompat-report.json"), "{}").unwrap();
+        std::fs::create_dir_all(g.build.join("package/tmp-crate")).unwrap();
+        g.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "2000")]);
+        assert!(!has_unit(p, "acme-app-1111111111111111") && has_unit(p, "acme-app-2222222222222222"), "{}", g.log());
+    }
+
     // Il percorso della cartella di build viene dalla configurazione di un repo: un collegamento
     // messo li' dentro non deve portare la pulizia a cancellare altrove.
     #[test]
@@ -1284,12 +1478,14 @@ esac
         f.clean(&[], &cap);
         assert!(victim.join("linked/data").exists() && victim.join("linked/info").exists());
 
-        // lo stesso a fine chat, quando l'hook toglie le temporanee della chat (in un'altra data
-        // dir: l'hook lancia anche la pulizia staccata, che qui non deve incrociare le altre)
+        // lo stesso a fine chat, quando l'hook segna scadute le temporanee della chat: non deve
+        // toccare l'`info` di qualcun altro (senza lo script della pulizia, per guardare solo l'hook)
         let h = CleanFixture::new();
+        std::fs::remove_file(h.data.join("bin").join(BUILD_CLEAN_SCRIPT)).unwrap();
         let (victim_h, temps_h) = (h.data.join("victim"), h.build.join("superzed-temp"));
         old_temp(&victim_h.join("old"));
         old_temp(&victim_h.join("linked"));
+        let untouched = |info: PathBuf| std::fs::metadata(info).unwrap().modified().unwrap().elapsed().unwrap() < 26 * HOUR;
         let end_chat = || {
             let end = serde_json::json!({"session_id": "chat-aaaa1111", "cwd": h.app});
             let lock_script = h.data.join("bin").join(LOCK_SCRIPT);
@@ -1297,12 +1493,17 @@ esac
         };
         symlink(&victim_h, &temps_h).unwrap();
         end_chat();
-        assert!(victim_h.join("old/data").exists() && victim_h.join("linked/data").exists());
+        assert!(untouched(victim_h.join("old/info")) && untouched(victim_h.join("linked/info")));
         std::fs::remove_file(&temps_h).unwrap();
         std::fs::create_dir(&temps_h).unwrap();
         symlink(victim_h.join("linked"), temps_h.join("chat-aaa-1")).unwrap();
         end_chat();
-        assert!(victim_h.join("linked/data").exists());
+        assert!(untouched(victim_h.join("linked/info")));
+        // il controllo sa vedere il segno: una temporanea vera della chat viene segnata
+        let real = temps_h.join("chat-aaa-2");
+        old_temp(&real);
+        end_chat();
+        assert!(!untouched(real.join("info")));
 
         // `deps` e `incremental` sono collegamenti: il taglio toglie solo cio' che sta nella cartella
         unit(p, "acme-app", "1111111111111111", "lib-acme_app", 6 * DAY, 100);

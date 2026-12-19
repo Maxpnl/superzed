@@ -242,7 +242,9 @@ seen_ws() {
 }
 
 # RUSTUP_AUTO_INSTALL=0: un hook non deve far scaricare una toolchain
-cargo_in() { (cd "$1" 2>/dev/null && RUSTUP_AUTO_INSTALL=0 "$CARGO_BIN" "${@:2}" 2>/dev/null); }
+cargo_in() {
+  (cd "$1" 2>/dev/null && env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR -u CARGO_BUILD_BUILD_DIR RUSTUP_AUTO_INSTALL=0 "$CARGO_BIN" "${@:2}" 2>/dev/null)
+}
 
 # register_workspace <cartella>: 0 e WS_ROOT/WS_BUILD/WS_TARGET se la cartella sta in un workspace
 # cargo, che entra nel registro. Per una cartella già vista non lancia cargo.
@@ -294,6 +296,8 @@ is_temp() {
 
 # build_dir_values <segmento>: un valore per riga per ogni modo di spostare la cartella di build.
 # Il segmento arriva senza il testo tra apici: un valore tra apici si vede come "" o \x27\x27.
+QUOTED_CONFIG='?config tra apici'
+
 build_dir_values() {
   local T=() i=0 n w next cargo=0
   read -ra T <<< "$1" || true
@@ -311,7 +315,11 @@ build_dir_values() {
         --target-dir=*) echo "${w#--target-dir=}" ;;
         --target-dir) echo "$next" ;;
         --config=build.target-dir=*|--config=build.build-dir=*) echo "${w#--config=build.*-dir=}" ;;
-        --config) case "$next" in build.target-dir=*|build.build-dir=*) echo "${next#build.*-dir=}" ;; esac ;;
+        --config=\'*|--config=\"*) echo "$QUOTED_CONFIG" ;;
+        --config) case "$next" in
+          build.target-dir=*|build.build-dir=*) echo "${next#build.*-dir=}" ;;
+          \'*|\"*) echo "$QUOTED_CONFIG" ;;
+        esac ;;
       esac
     fi
     i=$((i + 1))
@@ -327,6 +335,7 @@ guard_build_dirs() {
   while IFS= read -r seg; do
     while IFS= read -r value; do
       [ -n "$value" ] || continue
+      [ "$value" = "$QUOTED_CONFIG" ] && deny "Un --config tra apici non si può controllare, e potrebbe spostare la cartella di build: scrivilo senza apici, come --config chiave=valore."
       case "$value" in
         \"*|\'*) deny "$BUILD_DIR_MSG Scrivi il percorso senza apici." ;;
       esac
@@ -345,16 +354,17 @@ runs_cargo() {
   return 1
 }
 
-# drop_temps_of <chat>: toglie le temporanee della chat da ogni cartella del registro
-drop_temps_of() {
+# expire_temps_of <chat>: segna scadute le temporanee della chat, in ogni cartella del registro.
+# Le toglie la pulizia staccata: cancellare qui migliaia di file farebbe tagliare SessionEnd.
+expire_temps_of() {
   local ws b t d
   [ -f "$REG" ] || return 0
   while IFS=$'\t' read -r ws b t; do
-    # una cartella vera con dentro cartelle vere: un collegamento porterebbe a cancellare altrove
+    # una cartella vera con dentro cartelle vere: un collegamento porterebbe a toccare altrove
     [ -n "$b" ] && [ -d "$b/superzed-temp" ] && [ ! -L "$b/superzed-temp" ] || continue
     for d in "$b"/superzed-temp/*/; do
-      [ -f "${d}info" ] && [ ! -L "${d%/}" ] || continue
-      [ "$(sed -n 1p "${d}info")" = "$1" ] && rm -rf "${d%/}"
+      [ -f "${d}info" ] && [ ! -L "${d%/}" ] && [ ! -L "${d}info" ] || continue
+      [ "$(sed -n 1p "${d}info")" = "$1" ] && touch -t 200001010000 "${d}info"
     done
   done < "$REG"
 }
@@ -630,14 +640,14 @@ hook_session_end() {
   sid="$(printf '%s' "$input" | jq -r '.session_id // ""' 2>/dev/null)"
   cwd="$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)"
   [ -n "$sid" ] || exit 0
-  drop_temps_of "$sid"
   in_repo=0
   repo_of "${cwd:-$PWD}" && in_repo=1
+  # i lock per primi: se SessionEnd viene tagliato, almeno quelli non restano
+  if [ "$in_repo" = 1 ] && [ "$OWN_LOCK" = 0 ] && [ "$OFF" = 0 ]; then release_all "$sid"; fi
+  expire_temps_of "$sid"
   [ "$OFF" = 1 ] && exit 0
   # staccata: SessionEnd ha poco tempo e la pulizia può durare minuti
   build_clean --stacca </dev/null >/dev/null 2>&1
-  [ "$in_repo" = 1 ] && [ "$OWN_LOCK" = 0 ] || exit 0
-  release_all "$sid"
   exit 0
 }
 
