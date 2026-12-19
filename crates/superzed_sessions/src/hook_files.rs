@@ -1272,24 +1272,37 @@ esac
         old_temp(&victim.join("linked"));
         let cap = [("SUPERZED_BUILD_CAP_KB", "1000")];
         let temps = f.build.join("superzed-temp");
-        let lock_script = f.data.join("bin").join(LOCK_SCRIPT);
-        let end_chat = || {
-            let end = serde_json::json!({"session_id": "chat-aaaa1111", "cwd": f.app});
-            lock_run(&lock_script, &["hook-session-end"], &[("SUPERZED_LOCK_CARGO", "/nonexistent/cargo")], &end.to_string());
-        };
 
         // `superzed-temp` e' un collegamento: le «temporanee scadute» sono cartelle di qualcun altro
         symlink(&victim, &temps).unwrap();
         f.clean(&[], &cap);
-        end_chat();
         assert!(victim.join("old/data").exists() && victim.join("linked/data").exists());
         // una temporanea e' un collegamento a una cartella di qualcun altro
         std::fs::remove_file(&temps).unwrap();
         std::fs::create_dir(&temps).unwrap();
         symlink(victim.join("linked"), temps.join("chat-aaa-1")).unwrap();
         f.clean(&[], &cap);
-        end_chat();
         assert!(victim.join("linked/data").exists() && victim.join("linked/info").exists());
+
+        // lo stesso a fine chat, quando l'hook toglie le temporanee della chat (in un'altra data
+        // dir: l'hook lancia anche la pulizia staccata, che qui non deve incrociare le altre)
+        let h = CleanFixture::new();
+        let (victim_h, temps_h) = (h.data.join("victim"), h.build.join("superzed-temp"));
+        old_temp(&victim_h.join("old"));
+        old_temp(&victim_h.join("linked"));
+        let end_chat = || {
+            let end = serde_json::json!({"session_id": "chat-aaaa1111", "cwd": h.app});
+            let lock_script = h.data.join("bin").join(LOCK_SCRIPT);
+            lock_run(&lock_script, &["hook-session-end"], &[("SUPERZED_LOCK_CARGO", "/nonexistent/cargo")], &end.to_string());
+        };
+        symlink(&victim_h, &temps_h).unwrap();
+        end_chat();
+        assert!(victim_h.join("old/data").exists() && victim_h.join("linked/data").exists());
+        std::fs::remove_file(&temps_h).unwrap();
+        std::fs::create_dir(&temps_h).unwrap();
+        symlink(victim_h.join("linked"), temps_h.join("chat-aaa-1")).unwrap();
+        end_chat();
+        assert!(victim_h.join("linked/data").exists());
 
         // `deps` e `incremental` sono collegamenti: il taglio toglie solo cio' che sta nella cartella
         unit(p, "acme-app", "1111111111111111", "lib-acme_app", 6 * DAY, 100);
