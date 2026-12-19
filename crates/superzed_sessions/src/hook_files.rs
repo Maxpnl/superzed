@@ -168,6 +168,11 @@ pub fn settings_json(dir: &Path) -> serde_json::Value {
         }
         hooks.insert(event.to_string(), serde_json::Value::Array(groups));
     }
+    // non inoltrato a superzed: questo hook sostituisce la creazione del worktree di claude
+    hooks.insert(
+        "WorktreeCreate".to_string(),
+        serde_json::json!([{ "hooks": [lock("hook-worktree-create", 10)] }]),
+    );
     serde_json::json!({
         "hooks": hooks,
         "statusLine": {
@@ -478,6 +483,8 @@ mod tests {
         assert_eq!(v["hooks"]["SessionStart"][0]["hooks"][2]["command"], lock("hook-session-start"));
         assert_eq!(v["hooks"]["SessionEnd"][0]["hooks"][1]["command"], lock("hook-session-end"));
         assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 1, "gli altri eventi restano solo inoltrati");
+        assert_eq!(v["hooks"]["WorktreeCreate"][0]["hooks"][0]["command"], lock("hook-worktree-create"));
+        assert_eq!(v["hooks"]["WorktreeCreate"].as_array().unwrap().len(), 1, "non inoltrato: non e' in HOOK_EVENTS");
     }
 
     #[allow(clippy::disallowed_methods, reason="test sincrono su processi reali: non gira sull'executor di gpui")]
@@ -517,9 +524,25 @@ mod tests {
         out.contains("\"permissionDecision\":\"deny\"")
     }
 
-    #[test]
+    #[allow(clippy::disallowed_methods, reason="test sincrono su un processo reale: non gira sull'executor di gpui")]
+    fn lock_run(script: &Path, args: &[&str], env: &[(&str, &str)], stdin: &str) -> std::process::Output {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg(script).args(args);
+        cmd.env_clear()
+            .env("PATH", LOCK_TEST_PATH)
+            .env("HOME", script.parent().unwrap())
+            .env("SUPERZED_LOCK_WAIT", "0");
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        // lo script puo' uscire senza leggere stdin: pipe chiusa ammessa
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        child.wait_with_output().unwrap()
+    }
+
     #[allow(clippy::disallowed_methods, reason="controlla che jq ci sia: test sincrono")]
-    fn lock_script_keeps_chats_apart() {
+    fn lock_tools_missing() -> bool {
         let found = |tool: &str| {
             Command::new("/bin/sh")
                 .args(["-c", &format!("command -v {tool}")])
@@ -530,8 +553,13 @@ mod tests {
         };
         if !found("jq") || !found("perl") {
             eprintln!("jq o perl assenti: superzed-lock non ferma niente, test saltato");
-            return;
+            return true;
         }
+        false
+    }
+
+    /// Gli hook installati e un repo con un commit, il branch `feat` e il worktree `.worktrees/w`.
+    fn lock_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         write_hook_files(dir.path()).unwrap();
         let script = dir.path().join("bin").join(LOCK_SCRIPT);
@@ -544,6 +572,19 @@ mod tests {
         git(&repo, &["branch", "feat"]);
         git(&repo, &["worktree", "add", "-q", ".worktrees/w", "-b", "wt"]);
         let repo = repo.canonicalize().unwrap();
+        (dir, script, repo)
+    }
+
+    fn bash_input(cwd: &Path, sid: &str, cmd: &str) -> serde_json::Value {
+        serde_json::json!({"session_id": sid, "cwd": cwd, "tool_input": {"command": cmd}})
+    }
+
+    #[test]
+    fn lock_script_keeps_chats_apart() {
+        if lock_tools_missing() {
+            return;
+        }
+        let (_dir, script, repo) = lock_repo();
         let r = repo.to_str().unwrap();
         let edit = |sid: &str, file: &str| {
             lock(&script, "hook-edit", &serde_json::json!({"session_id": sid, "cwd": r, "tool_input": {"file_path": format!("{r}/{file}")}}))
@@ -596,5 +637,66 @@ mod tests {
         std::fs::write(repo.join(".superzed/lock.conf"), "off\n").unwrap();
         assert!(!denied(&edit("chat-d", "src/a.rs")));
         assert!(!denied(&lock(&script, "hook-bash-pre", &bash("chat-d", "git switch feat"))));
+    }
+
+    #[test]
+    fn lock_script_refuses_new_worktrees() {
+        if lock_tools_missing() {
+            return;
+        }
+        let (_dir, script, repo) = lock_repo();
+        let pre = |sid: &str, cmd: &str| lock(&script, "hook-bash-pre", &bash_input(&repo, sid, cmd));
+        for cmd in ["git worktree add ../x", "git -C . worktree add -b y ../y", "cd .worktrees/w && git worktree add ../z"] {
+            let out = pre("chat-a", cmd);
+            assert!(denied(&out) && out.contains("Niente worktree nuovi") && out.contains("su main"), "{cmd}: {out}");
+        }
+        for cmd in [
+            "git worktree list",
+            "git worktree remove .worktrees/w",
+            "git worktree prune",
+            "git commit -m 'never run git worktree add here'",
+        ] {
+            assert!(!denied(&pre("chat-a", cmd)), "{cmd}");
+        }
+        for cmd in ["git checkout -b x", "git switch feat", "git checkout --detach HEAD"] {
+            let out = pre("chat-a", cmd);
+            assert!(denied(&out) && !out.contains("worktree"), "{cmd}: {out}");
+        }
+
+        // un repo col suo dev-lock.sh tiene i suoi lock, ma il divieto vale anche li'
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::write(repo.join(".claude/settings.json"), r#"{"hooks":"scripts/dev-lock.sh"}"#).unwrap();
+        assert!(denied(&pre("chat-a", "git worktree add ../x")));
+        let edit = |sid: &str| {
+            let input = serde_json::json!({"session_id": sid, "cwd": repo, "tool_input": {"file_path": repo.join("src/a.rs")}});
+            lock(&script, "hook-edit", &input)
+        };
+        assert!(!denied(&edit("chat-a")) && !denied(&edit("chat-b")), "i lock li gestisce dev-lock.sh");
+        assert!(!denied(&pre("chat-b", "git switch feat")), "anche le regole sul branch");
+
+        std::fs::create_dir_all(repo.join(".superzed")).unwrap();
+        std::fs::write(repo.join(".superzed/lock.conf"), "off\n").unwrap();
+        assert!(!denied(&pre("chat-a", "git worktree add ../x")), "`off` spegne anche il divieto sul comando git");
+    }
+
+    #[test]
+    fn worktree_create_hook_always_refuses() {
+        let (dir, script, repo) = lock_repo();
+        let empty_path = dir.path().join("empty-path");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        let refuses = |cwd: &Path, path: &str| {
+            let input = serde_json::json!({"session_id": "chat-a", "cwd": cwd, "hook_event_name": "WorktreeCreate", "name": "acme"});
+            let out = lock_run(&script, &["hook-worktree-create"], &[("PATH", path)], &input.to_string());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{stderr}");
+            assert!(stderr.contains("Niente worktree nuovi"), "{stderr}");
+            assert!(out.stdout.is_empty(), "nessun percorso su stdout: claude lo prenderebbe per il worktree");
+        };
+        refuses(&repo, LOCK_TEST_PATH);
+        refuses(&repo, empty_path.to_str().unwrap());
+        refuses(dir.path(), LOCK_TEST_PATH);
+        std::fs::create_dir_all(repo.join(".superzed")).unwrap();
+        std::fs::write(repo.join(".superzed/lock.conf"), "off\n").unwrap();
+        refuses(&repo, LOCK_TEST_PATH);
     }
 }

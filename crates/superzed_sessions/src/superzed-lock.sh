@@ -9,6 +9,9 @@
 #   run:<nome>        preso DA SOLO per la durata di un lancio pesante (build, test),
 #                     al più 1 h; in coda fino a SUPERZED_LOCK_WAIT secondi (480).
 #
+# Niente worktree nuovi: `git worktree add` e i worktree di Claude Code vengono fermati;
+# quelli che esistono già continuano a funzionare.
+#
 # Uso a mano:
 #   superzed-lock elenco
 #   superzed-lock prendi <risorsa> "<cosa sto facendo>"
@@ -33,7 +36,7 @@ WAIT_RUN="${SUPERZED_LOCK_WAIT:-480}"
 ME="${SUPERZED_LOCK_OWNER:-${CLAUDE_CODE_SESSION_ID:-}}"
 DEFAULT_RUN_RE='^(cargo([[:space:]]+\+[^[:space:]]+)?[[:space:]]+(test|build|check|clippy|nextest|bench)|(npm|pnpm|yarn|bun)[[:space:]]+(run[[:space:]]+)?(test|build|typecheck)|(npx|pnpm[[:space:]]+exec|yarn[[:space:]]+exec)[[:space:]]+(--no-install[[:space:]]+)?(vitest|jest|playwright|tsc)|pytest|python3?[[:space:]]+-m[[:space:]]+pytest|go[[:space:]]+(test|build)|swift[[:space:]]+(build|test)|xcodebuild|(\./)?gradlew)([[:space:]]|$)'
 
-COMMON="" LOCKS="" MAIN_ROOT="" MAIN_BRANCH="" OFF=0
+COMMON="" LOCKS="" MAIN_ROOT="" MAIN_BRANCH="" OFF=0 OWN_LOCK=0
 FREE=() RUN_RES=() RUN_MODE=() RUN_RE=()
 
 # real_dir <cartella>: percorso reale (symlink risolti) anche se la cartella non esiste ancora
@@ -50,20 +53,22 @@ real_dir() {
 existing() { local d="$1"; while [ -n "$d" ] && [ ! -d "$d" ]; do d="$(dirname "$d")"; done; printf '%s' "${d:-/}"; }
 
 # repo_of <cartella>: imposta COMMON, LOCKS, MAIN_ROOT e la configurazione; 1 se non c'è un repo
-# o se i lock sono spenti.
+# o se il repo ha `off` (allora OFF=1). Con OWN_LOCK=1 il repo ha i suoi lock: valgono solo le
+# guardie che non li toccano.
 repo_of() {
   local d f kind a b rest
+  OFF=0 OWN_LOCK=0
   d="$(existing "$1")"
   COMMON="$(git -C "$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
   [ "$(basename "$COMMON")" = ".git" ] || return 1
   COMMON="$(real_dir "$COMMON")"
   MAIN_ROOT="$(dirname "$COMMON")"
   LOCKS="$COMMON/dev-locks"
-  OFF=0 MAIN_BRANCH="" FREE=() RUN_RES=() RUN_MODE=() RUN_RE=()
+  MAIN_BRANCH="" FREE=() RUN_RES=() RUN_MODE=() RUN_RE=()
   # un progetto con il suo dev-lock.sh (giunti-pos) si gestisce da solo: due hook in parallelo
   # sugli stessi lock si ruberebbero la directory
   if [ -f "$MAIN_ROOT/.claude/settings.json" ] && grep -q 'dev-lock\.sh' "$MAIN_ROOT/.claude/settings.json"; then
-    return 1
+    OWN_LOCK=1
   fi
   f="$MAIN_ROOT/.superzed/lock.conf"
   if [ -f "$f" ]; then
@@ -205,6 +210,7 @@ hook_edit() {
   case "$fp" in /*) ;; *) fp="$(printf '%s' "$input" | jq -r '.cwd // ""')/$fp" ;; esac
   fp="$(real_dir "$(dirname "$fp")")/$(basename "$fp")"
   repo_of "$(dirname "$fp")" || exit 0
+  [ "$OWN_LOCK" = 1 ] && exit 0
   in_main_checkout "$(dirname "$fp")" || exit 0
   case "$fp" in "$MAIN_ROOT"/*) ;; *) exit 0 ;; esac
   rel="${fp#"$MAIN_ROOT"/}"
@@ -255,8 +261,16 @@ git_parts() {
 
 broad() { case "$1" in .|./|:/|:/*|'*'|':(top)'*|-A|--all) return 0 ;; esac; return 1; }
 
-# switch_reason <cwd>: perché il comando git in GSUB/GARGS porterebbe il checkout principale
-# via dal branch principale (vuoto se non lo fa)
+NO_WORKTREE_TAIL="a commit piccoli. Se il lavoro non può arrivare a pezzi, dillo all'owner prima di partire."
+
+on_main() { if [ -n "$MAIN_BRANCH" ]; then printf 'su %s' "$MAIN_BRANCH"; else printf 'sul branch principale'; fi; }
+
+no_worktree_msg() {
+  printf 'Niente worktree nuovi: si lavora nel checkout principale %s, %s' "$(on_main)" "$NO_WORKTREE_TAIL"
+}
+
+# switch_reason <cwd>: il messaggio se il comando git in GSUB/GARGS porterebbe il checkout
+# principale via dal branch principale (vuoto se non lo fa)
 switch_reason() {
   local a cwd="$1" newb=0 detach=0 dashdash=0 target="" i=0 n="${#GARGS[@]}"
   while [ "$i" -lt "$n" ]; do
@@ -274,10 +288,10 @@ switch_reason() {
     esac
   done
   if [ "$newb" = 1 ]; then
-    echo "un branch nuovo si apre in un worktree (git worktree add), e solo per lavori grossi che non devono arrivare a pezzi."
+    echo "Nel checkout principale non si aprono branch: si lavora $(on_main) a commit piccoli; se serve un branch dillo all'owner."
     return
   fi
-  if [ "$detach" = 1 ]; then echo "niente HEAD staccato nel checkout principale: per guardare un commit usa un worktree."; return; fi
+  if [ "$detach" = 1 ]; then echo "Per guardare un commit usa git show o git diff, senza spostare il checkout principale."; return; fi
   [ -n "$target" ] && [ -n "$MAIN_BRANCH" ] || return
   [ "$target" = "$MAIN_BRANCH" ] && return
   if [ "$GSUB" = checkout ]; then
@@ -290,9 +304,9 @@ switch_reason() {
     fi
   fi
   if [ "$target" = "-" ]; then
-    echo "per tornare su $MAIN_BRANCH usa git switch $MAIN_BRANCH; gli altri branch si lavorano nel loro worktree."
+    echo "Il checkout principale resta su $MAIN_BRANCH: per tornarci usa git switch $MAIN_BRANCH."
   else
-    echo "per lavorare su «${target}» usa il suo worktree."
+    echo "Il checkout principale resta su $MAIN_BRANCH."
   fi
 }
 
@@ -353,7 +367,7 @@ run_matches() {
 }
 
 hook_bash_pre() {
-  local input sid cmd cwd main seg other why what waited i res mode bg
+  local input sid cmd cwd main seg other why what waited i res mode bg in_repo
   input="$(cat)"
   sid="$(printf '%s' "$input" | jq -r '.session_id // ""')"
   cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // ""')"
@@ -361,7 +375,19 @@ hook_bash_pre() {
   bg="$(printf '%s' "$input" | jq -r '.tool_input.run_in_background // false')"
   [ -n "$sid" ] && [ -n "$cmd" ] || exit 0
   cwd="$(effective_cwd "${cwd:-$PWD}" "$cmd")"
-  repo_of "$cwd" || exit 0
+  in_repo=0
+  repo_of "$cwd" && in_repo=1
+  [ "$OFF" = 1 ] && exit 0
+
+  # 0. Niente worktree nuovi, da qualunque cartella.
+  while IFS= read -r seg; do
+    words "$seg"
+    [ "${#W[@]}" -gt 0 ] && [ "${W[0]}" = git ] || continue
+    git_parts
+    [ "$GSUB" = worktree ] && [ "${GARGS[0]:-}" = add ] && deny "$(no_worktree_msg)"
+  done <<< "$(segments "$cmd")"
+
+  [ "$in_repo" = 1 ] && [ "$OWN_LOCK" = 0 ] || exit 0
 
   if in_main_checkout "$cwd"; then
     other="$(others_editing "$sid")"
@@ -373,7 +399,7 @@ hook_bash_pre() {
       case "$GSUB" in
         switch|checkout)
           why="$(switch_reason "$cwd")"
-          [ -n "$why" ] && deny "Il checkout principale resta su ${MAIN_BRANCH:-il branch principale}: $why" ;;
+          [ -n "$why" ] && deny "$why" ;;
       esac
       # 2. Niente comandi che prendono o buttano i file di un'altra chat che lavora qui.
       if [ -n "$other" ] && takes_others_files; then
@@ -407,6 +433,7 @@ hook_bash_post() {
   cwd="$(printf '%s' "$input" | jq -r '.cwd // ""')"
   [ -n "$sid" ] && [ -n "$cmd" ] || exit 0
   repo_of "$(effective_cwd "${cwd:-$PWD}" "$cmd")" || exit 0
+  [ "$OWN_LOCK" = 1 ] && exit 0
   for i in $(run_matches "$cmd"); do
     release "${RUN_RES[$i]}" "$sid" || true
   done
@@ -418,6 +445,7 @@ hook_session_start() {
   input="$(cat)"
   cwd="$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)"
   repo_of "${cwd:-$PWD}" || exit 0
+  [ "$OWN_LOCK" = 1 ] && exit 0
   [ -n "$MAIN_BRANCH" ] || exit 0
   branch="$(git -C "$MAIN_ROOT" branch --show-current 2>/dev/null)"
   if [ "$branch" != "$MAIN_BRANCH" ]; then
@@ -433,13 +461,25 @@ hook_session_end() {
   cwd="$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)"
   [ -n "$sid" ] || exit 0
   repo_of "${cwd:-$PWD}" || exit 0
+  [ "$OWN_LOCK" = 1 ] && exit 0
   release_all "$sid"
   exit 0
+}
+
+# Claude Code chiama questo hook AL POSTO della sua creazione del worktree: non può farsi da
+# parte, quindi rifiuta sempre (anche senza jq, fuori da git e con `off`).
+hook_worktree_create() {
+  cat >/dev/null 2>&1
+  MAIN_BRANCH=""
+  no_worktree_msg >&2
+  echo >&2
+  exit 2
 }
 
 need_me() { [ -n "$ME" ] || { echo "superzed-lock: manca l'id della chat (CLAUDE_CODE_SESSION_ID o SUPERZED_LOCK_OWNER)" >&2; exit 2; }; }
 
 case "${1:-elenco}" in
+  hook-worktree-create) hook_worktree_create ;;
   hook-*)
     # una guardia rotta non ferma il lavoro
     if ! command -v jq >/dev/null 2>&1 || ! command -v perl >/dev/null 2>&1; then cat >/dev/null 2>&1; exit 0; fi
@@ -453,7 +493,7 @@ case "${1:-elenco}" in
     esac ;;
   -h|--help|help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//' ;;
   *)
-    repo_of "$PWD" || { echo "superzed-lock: non è un repo git con i lock attivi"; exit 0; }
+    repo_of "$PWD" && [ "$OWN_LOCK" = 0 ] || { echo "superzed-lock: non è un repo git con i lock attivi"; exit 0; }
     case "$1" in
       elenco) out="$(list)"; [ -n "$out" ] && echo "$out" || echo "Nessun lock." ;;
       prendi)
