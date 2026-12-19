@@ -242,6 +242,8 @@ cargo_in() { (cd "$1" 2>/dev/null && RUSTUP_AUTO_INSTALL=0 "$CARGO_BIN" "${@:2}"
 
 # register_workspace <cartella>: 0 e WS_ROOT/WS_BUILD/WS_TARGET se la cartella sta in un workspace
 # cargo, che entra nel registro. Per una cartella già vista non lancia cargo.
+# Lanciare cargo in una cartella esegue ciò che il repo configura (toolchain, config): si chiama
+# solo dove cargo è già stato lanciato per scelta della chat o dell'utente, mai da soli.
 register_workspace() {
   local dir="$1" ws manifest meta b t
   WS_ROOT="" WS_BUILD="" WS_TARGET=""
@@ -327,6 +329,16 @@ guard_build_dirs() {
       if is_temp "$value" "$1"; then touch "$TEMP_DIR/info"; else deny "$BUILD_DIR_MSG"; fi
     done <<< "$(build_dir_values "$seg")"
   done <<< "$(segments "$2")"
+}
+
+# runs_cargo <comando>: il comando lancia cargo (o cross) in prima persona?
+runs_cargo() {
+  local seg
+  while IFS= read -r seg; do
+    words "$seg"
+    case "${W[0]:-}" in cargo|cargo-*|cross) return 0 ;; esac
+  done <<< "$(segments "$1")"
+  return 1
 }
 
 # drop_temps_of <chat>: toglie le temporanee della chat da ogni cartella del registro
@@ -579,7 +591,7 @@ hook_bash_post() {
   in_repo=0
   repo_of "$cwd" && in_repo=1
   [ "$OFF" = 1 ] && exit 0
-  register_workspace "$cwd" || true
+  if runs_cargo "$cmd"; then register_workspace "$cwd" || true; fi
   [ "$in_repo" = 1 ] && [ "$OWN_LOCK" = 0 ] || exit 0
   for i in $(run_matches "$cmd"); do
     release "${RUN_RES[$i]}" "$sid" || true
@@ -588,15 +600,11 @@ hook_bash_post() {
 }
 
 hook_session_start() {
-  local input cwd branch in_repo
+  local input cwd branch
   input="$(cat)"
   cwd="$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)"
-  cwd="$(real_dir "${cwd:-$PWD}")"
-  in_repo=0
-  repo_of "$cwd" && in_repo=1
-  [ "$OFF" = 1 ] && exit 0
-  register_workspace "$cwd" || true
-  [ "$in_repo" = 1 ] && [ "$OWN_LOCK" = 0 ] || exit 0
+  repo_of "${cwd:-$PWD}" || exit 0
+  [ "$OWN_LOCK" = 1 ] && exit 0
   [ -n "$MAIN_BRANCH" ] || exit 0
   branch="$(git -C "$MAIN_ROOT" branch --show-current 2>/dev/null)"
   if [ "$branch" != "$MAIN_BRANCH" ]; then

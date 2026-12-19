@@ -736,41 +736,46 @@ esac
         let (build, target) = (data.join("build/ab/cd"), data.join("target"));
         workspace(&app, &build, &target, &["acme-app"]);
         let env = [("SUPERZED_LOCK_CARGO", cargo.to_str().unwrap()), ("FAKE_CARGO_LOG", cargo_log.to_str().unwrap())];
-        let hook = |sub: &str, cwd: &Path, env: &[(&str, &str)]| {
-            let out = lock_run(&script, &[sub], env, &bash_input(cwd, "chat-a", "ls").to_string());
+        let hook = |sub: &str, cwd: &Path, cmd: &str, env: &[(&str, &str)]| {
+            let out = lock_run(&script, &[sub], env, &bash_input(cwd, "chat-a", cmd).to_string());
             assert!(out.status.success() && out.stdout.is_empty(), "{sub}: {}", String::from_utf8_lossy(&out.stderr));
         };
         let registry = || std::fs::read_to_string(data.join("build-dirs")).unwrap_or_default();
         let cargo_calls = || std::fs::read_to_string(&cargo_log).unwrap_or_default().lines().count();
 
-        hook("hook-session-start", &app, &env);
+        // lanciare cargo in una cartella esegue cio' che il repo configura: gli hook lo fanno solo
+        // dopo che la chat ha lanciato cargo li', mai all'avvio o dopo un comando qualunque
+        hook("hook-session-start", &app, "", &env);
+        hook("hook-bash-post", &app, "ls && git commit -m 'cargo build'", &env);
+        assert_eq!((registry().as_str(), cargo_calls()), ("", 0));
+
+        hook("hook-bash-post", &app, "cargo test -p acme-app", &env);
         assert_eq!(registry(), format!("{}\t{}\t{}\n", app.display(), build.display(), target.display()));
-        hook("hook-bash-post", &app.join("src"), &env);
+        hook("hook-bash-post", &app.join("src"), "cd . && RUSTFLAGS=-g cargo build", &env);
         assert_eq!(registry().lines().count(), 1, "un workspace, una riga");
         let calls = cargo_calls();
-        hook("hook-bash-post", &app.join("src"), &env);
-        hook("hook-session-start", &app, &env);
+        hook("hook-bash-post", &app.join("src"), "cargo build", &env);
+        hook("hook-bash-post", &app, "cargo build", &env);
         assert_eq!(cargo_calls(), calls, "per una cartella gia' vista cargo non riparte");
 
         let plain = data.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        hook("hook-bash-post", &plain, &env);
+        hook("hook-bash-post", &plain, "cargo install acme-tool", &env);
         let calls = cargo_calls();
-        hook("hook-bash-post", &plain, &env);
+        hook("hook-bash-post", &plain, "cargo install acme-tool", &env);
         assert_eq!((registry().lines().count(), cargo_calls()), (1, calls), "fuori da un workspace: niente riga, una sola domanda");
 
         let other = data.join("other_app");
         workspace(&other, &data.join("build/ef/gh"), &target, &["other-app"]);
-        hook("hook-bash-post", &other, &[("SUPERZED_LOCK_CARGO", "/nonexistent/cargo")]);
+        hook("hook-bash-post", &other, "cargo check", &[("SUPERZED_LOCK_CARGO", "/nonexistent/cargo")]);
         assert_eq!(registry().lines().count(), 1, "senza cargo non si registra e non si ferma niente");
-        hook("hook-bash-post", &other, &env);
+        hook("hook-bash-post", &other, "cargo check", &env);
         assert_eq!(registry().lines().count(), 2, "tornato cargo, il workspace si registra");
 
         workspace(&repo.join("crate_x"), &data.join("build/ij/kl"), &target, &["crate-x"]);
         std::fs::create_dir_all(repo.join(".superzed")).unwrap();
         std::fs::write(repo.join(".superzed/lock.conf"), "off\n").unwrap();
-        hook("hook-bash-post", &repo.join("crate_x"), &env);
-        hook("hook-session-start", &repo.join("crate_x"), &env);
+        hook("hook-bash-post", &repo.join("crate_x"), "cargo build", &env);
         assert_eq!(registry().lines().count(), 2, "un repo con `off` resta fuori dal registro");
     }
 
