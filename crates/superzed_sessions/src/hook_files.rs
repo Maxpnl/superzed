@@ -1250,6 +1250,79 @@ esac
         assert!(f.registry().contains("only\ttwo\n") && f.registry().contains("relative/path"), "le righe che non capisce restano");
     }
 
+    // Il percorso della cartella di build viene dalla configurazione di un repo: un collegamento
+    // messo li' dentro non deve portare la pulizia a cancellare altrove.
+    #[test]
+    fn build_clean_never_follows_symlinks() {
+        use std::os::unix::fs::symlink;
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        let p = &f.profile;
+        unit(p, "acme-app", "9999999999999999", "lib-acme_app", Duration::ZERO, 10);
+        let victim = f.data.join("victim");
+        let old_temp = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("data"), "keep").unwrap();
+            std::fs::write(dir.join("info"), "chat-aaaa1111\n1\nx\n").unwrap();
+            set_age(&dir.join("info"), 25 * HOUR);
+        };
+        old_temp(&victim.join("old"));
+        old_temp(&victim.join("linked"));
+        let cap = [("SUPERZED_BUILD_CAP_KB", "1000")];
+        let temps = f.build.join("superzed-temp");
+        let lock_script = f.data.join("bin").join(LOCK_SCRIPT);
+        let end_chat = || {
+            let end = serde_json::json!({"session_id": "chat-aaaa1111", "cwd": f.app});
+            lock_run(&lock_script, &["hook-session-end"], &[("SUPERZED_LOCK_CARGO", "/nonexistent/cargo")], &end.to_string());
+        };
+
+        // `superzed-temp` e' un collegamento: le «temporanee scadute» sono cartelle di qualcun altro
+        symlink(&victim, &temps).unwrap();
+        f.clean(&[], &cap);
+        end_chat();
+        assert!(victim.join("old/data").exists() && victim.join("linked/data").exists());
+        // una temporanea e' un collegamento a una cartella di qualcun altro
+        std::fs::remove_file(&temps).unwrap();
+        std::fs::create_dir(&temps).unwrap();
+        symlink(victim.join("linked"), temps.join("chat-aaa-1")).unwrap();
+        f.clean(&[], &cap);
+        end_chat();
+        assert!(victim.join("linked/data").exists() && victim.join("linked/info").exists());
+
+        // `deps` e `incremental` sono collegamenti: il taglio toglie solo cio' che sta nella cartella
+        unit(p, "acme-app", "1111111111111111", "lib-acme_app", 6 * DAY, 100);
+        std::fs::create_dir_all(victim.join("deps")).unwrap();
+        for entry in std::fs::read_dir(p.join("deps")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::rename(entry.path(), victim.join("deps").join(entry.file_name())).unwrap();
+        }
+        std::fs::remove_dir(p.join("deps")).unwrap();
+        symlink(victim.join("deps"), p.join("deps")).unwrap();
+        incremental(&victim, "acme_app-x1", 9 * DAY, 100);
+        symlink(victim.join("incremental"), p.join("incremental")).unwrap();
+        let out_dir = p.join("build/acme-app-1111111111111111");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(out_dir.join("out.bin"), vec![1u8; 1700 * 1024]).unwrap();
+        f.clean(&[], &cap);
+        assert!(!out_dir.exists() && !has_unit(p, "acme-app-1111111111111111"), "il taglio c'e' stato");
+        assert!(victim.join("deps/libacme_app-1111111111111111.rlib").exists());
+        assert!(victim.join("incremental/acme_app-x1/s-abc/dep-graph.bin").exists());
+
+        // la cartella di build stessa e' un collegamento: non e' gestita
+        let g = CleanFixture::new();
+        unit(&g.profile, "acme-app", "1111111111111111", "lib-acme_app", 20 * DAY, 1700);
+        let link = g.data.join("build/li/nk");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&g.build, &link).unwrap();
+        workspace(&g.app, &link, &g.target, &["acme-app"]);
+        std::fs::write(g.data.join("build-dirs"), "").unwrap();
+        register(&g.data, &g.app, &link, &g.target);
+        g.clean(&[], &cap);
+        assert!(has_unit(&g.profile, "acme-app-1111111111111111"));
+    }
+
     #[test]
     fn build_clean_runs_one_at_a_time_and_survives_missing_pieces() {
         if lock_tools_missing() {

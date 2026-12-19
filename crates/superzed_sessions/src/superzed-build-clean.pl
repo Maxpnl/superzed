@@ -14,8 +14,11 @@
 # solo workspace, col CACHEDIR.TAG di cargo e dentro solo ciò che cargo ci mette. Tutto il resto
 # non si tocca. Si cancella solo tenendo il lock di cargo, che copre anche le build di terminale
 # ed editor. A SessionEnd superzed-lock la lancia con --stacca.
+# Il percorso della cartella viene dalla configurazione di un repo: niente di ciò che si cancella
+# può passare da un collegamento simbolico e finire fuori da lì.
 use strict;
 use warnings;
+use Cwd ();
 use Fcntl qw(:flock);
 use File::Path qw(remove_tree);
 use JSON::PP ();
@@ -90,6 +93,33 @@ sub tree_kb {
         $kb += tree_kb("$path/$_") for children($path);
     }
     return $kb;
+}
+
+# il percorso sta davvero dentro la cartella di build, senza uscirne per un collegamento?
+sub inside {
+    my ($path, $build) = @_;
+    my $root = Cwd::realpath($build) // return 0;
+    (my $parent = $path) =~ s{/[^/]+$}{};
+    my $real = Cwd::realpath($parent) // return 0;
+    return $real eq $root || index($real, "$root/") == 0;
+}
+
+# toglie un file o un albero, solo se sta dentro la cartella di build
+sub remove_inside {
+    my ($path, $build) = @_;
+    return unless inside($path, $build);
+    if (-d $path && !-l $path) { remove_tree($path, { error => \my $errors }) } else { unlink $path }
+}
+
+sub plain_dir { return -d $_[0] && !-l $_[0] }
+
+sub has_cargo_tag {
+    my ($build) = @_;
+    return 0 if -l "$build/CACHEDIR.TAG";
+    open(my $tag, '<', "$build/CACHEDIR.TAG") or return 0;
+    my $text = do { local $/; <$tag> } // '';
+    close $tag;
+    return $text =~ /^\Q$TAG_SIGNATURE\E\s*$/m && $text =~ /cargo/i;
 }
 
 sub cargo_found {
@@ -174,14 +204,12 @@ sub not_cargo {
     my ($build) = @_;
     return 'percorso non valido' unless $build =~ m{^/[^/]+/[^/]} && $build !~ m{/\.\.?(/|$)};
     return 'è la home' if defined $ENV{HOME} && $build eq $ENV{HOME};
-    return 'non ha il CACHEDIR.TAG di cargo' unless open(my $tag, '<', "$build/CACHEDIR.TAG");
-    my $text = do { local $/; <$tag> } // '';
-    close $tag;
-    return 'non ha il CACHEDIR.TAG di cargo' unless $text =~ /^\Q$TAG_SIGNATURE\E\s*$/m && $text =~ /cargo/i;
+    return 'è un collegamento' if -l $build;
+    return 'non ha il CACHEDIR.TAG di cargo' unless has_cargo_tag($build);
     for my $name (children($build)) {
         next if $name =~ /^(CACHEDIR\.TAG|\.rustc_info\.json|\.rustdoc_fingerprint\.json|\.DS_Store|superzed-temp|tmp)$/;
         my $dir = "$build/$name";
-        next if -d $dir && !-l $dir && (is_profile($dir) || grep { -d "$dir/$_" && is_profile("$dir/$_") } children($dir));
+        next if plain_dir($dir) && (is_profile($dir) || grep { plain_dir("$dir/$_") && is_profile("$dir/$_") } children($dir));
         return "contiene altro ($name)";
     }
     return '';
@@ -190,9 +218,12 @@ sub not_cargo {
 sub temps {
     my ($build) = @_;
     my @found;
+    # le temporanee stanno in una cartella vera di una cartella di cargo, e sono cartelle vere
+    return () unless $build =~ m{^/[^/]+/[^/]} && $build !~ m{/\.\.?(/|$)} && !-l $build;
+    return () unless plain_dir("$build/superzed-temp") && has_cargo_tag($build);
     for my $name (sort(children("$build/superzed-temp"))) {
         my $dir = "$build/superzed-temp/$name";
-        next unless -f "$dir/info";
+        next unless plain_dir($dir) && -f "$dir/info" && !-l "$dir/info";
         open(my $info, '<', "$dir/info") or next;
         chomp(my @lines = <$info>);
         close $info;
@@ -306,6 +337,7 @@ sub cargo_locks {
 
 sub remove_whole {
     my ($action, $build, $workspace) = @_;
+    return if -l $build;
     my $before = du_kb($build);
     remove_tree($build, { error => \my $errors });
     note($action, $build, $workspace, human($before) . ' -> ' . (-e $build ? human(du_kb($build)) : '0'));
@@ -318,22 +350,22 @@ sub units {
     my (@units, %groups);
     for my $profile (profiles($build)) {
         my %deps;
-        for my $name (children("$profile/deps")) {
+        for my $name (plain_dir("$profile/deps") ? children("$profile/deps") : ()) {
             push @{ $deps{$1} }, "$profile/deps/$name" if $name =~ /-([0-9a-f]{16})(?:\.|$)/;
         }
-        for my $name (children("$profile/.fingerprint")) {
+        for my $name (plain_dir("$profile/.fingerprint") ? children("$profile/.fingerprint") : ()) {
             next unless $name =~ /^(.+)-([0-9a-f]{16})$/;
             my ($package, $hash) = ($1, $2);
             my $dir = "$profile/.fingerprint/$name";
             my @kinds = sort grep { !/^dep-/ && !/\.json$/ && $_ ne 'invoked.timestamp' } children($dir);
             (my $crate = $package) =~ tr/-/_/;
             my @paths = ($dir, @{ $deps{$hash} // [] });
-            push @paths, "$profile/build/$name" if -e "$profile/build/$name";
+            push @paths, "$profile/build/$name" if plain_dir("$profile/build") && -e "$profile/build/$name";
             my $unit = { paths => \@paths, time => newest_inside($dir), own => $own{$crate} ? 1 : 0 };
             push @units, $unit;
             push @{ $groups{ join("\0", $profile, $package, @kinds) } }, $unit;
         }
-        for my $name (children("$profile/incremental")) {
+        for my $name (plain_dir("$profile/incremental") ? children("$profile/incremental") : ()) {
             my $dir = "$profile/incremental/$name";
             (my $crate = $name) =~ s/-[0-9a-z]+$//;
             my $time = mtime($dir);
@@ -365,7 +397,7 @@ sub cut {
             my $unit = shift @queue;
             for my $path (@{ $unit->{paths} }) {
                 $size -= tree_kb($path);
-                if (-d $path && !-l $path) { remove_tree($path, { error => \my $errors }) } else { unlink $path }
+                remove_inside($path, $build);
             }
         }
         $size = du_kb($build);
@@ -412,7 +444,7 @@ sub clean {
         next if $swept{ $row->{build} }++;
         for my $temp (temps($row->{build})) {
             next unless $now - $temp->{used} > $TEMP_TTL;
-            remove_tree($temp->{dir}, { error => \my $errors });
+            remove_inside($temp->{dir}, $row->{build});
             note('temporanea', $temp->{dir}, $row->{workspace}, "chat " . substr($temp->{chat}, 0, 8) . ": $temp->{why}");
         }
     }

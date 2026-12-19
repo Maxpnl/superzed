@@ -350,9 +350,10 @@ drop_temps_of() {
   local ws b t d
   [ -f "$REG" ] || return 0
   while IFS=$'\t' read -r ws b t; do
-    [ -n "$b" ] && [ -d "$b/superzed-temp" ] || continue
+    # una cartella vera con dentro cartelle vere: un collegamento porterebbe a cancellare altrove
+    [ -n "$b" ] && [ -d "$b/superzed-temp" ] && [ ! -L "$b/superzed-temp" ] || continue
     for d in "$b"/superzed-temp/*/; do
-      [ -f "${d}info" ] || continue
+      [ -f "${d}info" ] && [ ! -L "${d%/}" ] || continue
       [ "$(sed -n 1p "${d}info")" = "$1" ] && rm -rf "${d%/}"
     done
   done < "$REG"
@@ -667,7 +668,7 @@ build_temp() {
     printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by superzed-lock for cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n' > "$WS_BUILD/CACHEDIR.TAG"
   fi
   base="$WS_BUILD/superzed-temp"
-  mkdir -p "$base" || exit 1
+  [ ! -L "$base" ] && mkdir -p "$base" || { echo "superzed-lock: $base non è una cartella usabile" >&2; exit 1; }
   while ! mkdir "$base/$(short "$ME")-$n" 2>/dev/null; do
     n=$((n + 1))
     [ "$n" -le 99 ] || { echo "superzed-lock: troppe cartelle temporanee in $base" >&2; exit 1; }
