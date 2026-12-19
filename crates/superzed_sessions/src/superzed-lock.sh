@@ -15,6 +15,8 @@
 # Le build vanno nella cartella del progetto (quella che dice cargo): un CARGO_TARGET_DIR o un
 # --target-dir inventato viene fermato. Chi ha bisogno di una cartella separata la chiede con
 # `build temp`: nasce dentro la cartella del progetto, col nome della chat e il motivo.
+# A fine chat parte la pulizia (superzed-build-clean): toglie le temporanee dimenticate e
+# riporta sotto il tetto le cartelle di build registrate.
 #
 # Uso a mano:
 #   superzed-lock elenco
@@ -23,6 +25,8 @@
 #   superzed-lock lascia-tutti
 #   superzed-lock build temp "<perché>"
 #   superzed-lock build lascia <percorso> [--forza]
+#   superzed-lock build elenco
+#   superzed-lock build pulisci
 #
 # Configurazione del progetto, opzionale: <radice>/.superzed/lock.conf
 #   off                                  niente lock in questo repo
@@ -613,15 +617,25 @@ hook_session_start() {
   exit 0
 }
 
+# build_clean [--stacca|--elenco]: lancia la pulizia sulla data dir
+build_clean() {
+  [ -f "$DATA/bin/superzed-build-clean" ] && command -v perl >/dev/null 2>&1 || return 0
+  perl "$DATA/bin/superzed-build-clean" "$@" "$DATA"
+}
+
 hook_session_end() {
-  local input sid cwd
+  local input sid cwd in_repo
   input="$(cat)"
   sid="$(printf '%s' "$input" | jq -r '.session_id // ""' 2>/dev/null)"
   cwd="$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)"
   [ -n "$sid" ] || exit 0
   drop_temps_of "$sid"
-  repo_of "${cwd:-$PWD}" || exit 0
-  [ "$OWN_LOCK" = 1 ] && exit 0
+  in_repo=0
+  repo_of "${cwd:-$PWD}" && in_repo=1
+  [ "$OFF" = 1 ] && exit 0
+  # staccata: SessionEnd ha poco tempo e la pulizia può durare minuti
+  build_clean --stacca </dev/null >/dev/null 2>&1
+  [ "$in_repo" = 1 ] && [ "$OWN_LOCK" = 0 ] || exit 0
   release_all "$sid"
   exit 0
 }
@@ -683,7 +697,9 @@ build_cmd() {
   case "${1:-}" in
     temp) build_temp "${2:-}" ;;
     lascia) build_leave "${2:-}" "${3:-}" ;;
-    *) echo "uso: superzed-lock build temp \"<perché>\" | lascia <percorso> [--forza]" >&2; exit 2 ;;
+    elenco) build_clean --elenco ;;
+    pulisci) build_clean ;;
+    *) echo "uso: superzed-lock build temp \"<perché>\" | lascia <percorso> [--forza] | elenco | pulisci" >&2; exit 2 ;;
   esac
 }
 

@@ -117,6 +117,12 @@ pub const LOCK_SCRIPT: &str = "superzed-lock";
 /// Lock fra chat che lavorano nello stesso repo (lock per cartella, guardie git, coda dei lanci).
 const LOCK_SH: &str = include_str!("superzed-lock.sh");
 
+/// Nome dello script che tiene sotto un tetto le cartelle di build di cargo, in `<dir>/bin`.
+pub const BUILD_CLEAN_SCRIPT: &str = "superzed-build-clean";
+
+/// La pulizia delle cartelle di build: la lancia `superzed-lock` a fine chat.
+const BUILD_CLEAN_PL: &str = include_str!("superzed-build-clean.pl");
+
 fn wait_context_script() -> String {
     format!(
         "#!/bin/sh\n# superzed: a SessionStart lo stdout dell'hook entra nel contesto della chat\ncat >/dev/null 2>&1\nif [ -n \"${{SUPERZED_NODE-}}\" ]; then\n  cat <<'SUPERZED_WAIT_RULE'\n{WAIT_RULE}\nSUPERZED_WAIT_RULE\nfi\nexit 0\n"
@@ -205,10 +211,12 @@ pub fn write_hook_files(dir: &Path) -> anyhow::Result<PathBuf> {
     write_if_changed(&wait, WAIT_SH)?;
     let lock = bin.join(LOCK_SCRIPT);
     write_if_changed(&lock, LOCK_SH)?;
+    let build_clean = bin.join(BUILD_CLEAN_SCRIPT);
+    write_if_changed(&build_clean, BUILD_CLEAN_PL)?;
     write_if_changed(&dir.join(WAIT_CONTEXT_FILE), &wait_context_script())?;
     // sempre, anche se il contenuto non e' cambiato: claude li esegue per nome dal PATH
     use std::os::unix::fs::PermissionsExt as _;
-    for script in [&wait, &lock] {
+    for script in [&wait, &lock, &build_clean] {
         std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755))
             .with_context(|| format!("permissions of {}", script.display()))?;
     }
@@ -887,6 +895,455 @@ esac
         workspace(&spaced, &data.join("build dir/x"), &data.join("target"), &["spaced-app"]);
         let out = lock_in(&spaced, &script, &["build", "temp", "x"], &env("chat-aaaa1111"));
         assert!(out.status.code() == Some(1) && text(&out).contains("spazi"), "{}", text(&out));
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+    const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+
+    fn set_age(path: &Path, age: Duration) {
+        let file = std::fs::File::open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age).unwrap();
+    }
+
+    /// Un'unita' come la lascia cargo: la cartella in `.fingerprint` e i suoi file in `deps`.
+    fn unit(profile: &Path, package: &str, hash: &str, kind: &str, age: Duration, kb: usize) {
+        let fingerprint = profile.join(".fingerprint").join(format!("{package}-{hash}"));
+        let deps = profile.join("deps");
+        std::fs::create_dir_all(&fingerprint).unwrap();
+        std::fs::create_dir_all(&deps).unwrap();
+        let krate = package.replace('-', "_");
+        let rlib = deps.join(format!("lib{krate}-{hash}.rlib"));
+        std::fs::write(&rlib, vec![1u8; kb * 1024]).unwrap();
+        set_age(&rlib, age);
+        for small in [fingerprint.join(kind), fingerprint.join("invoked.timestamp"), deps.join(format!("{krate}-{hash}.d"))] {
+            std::fs::write(&small, "x").unwrap();
+            set_age(&small, age);
+        }
+    }
+
+    fn has_unit(profile: &Path, name: &str) -> bool {
+        profile.join(".fingerprint").join(name).exists()
+    }
+
+    fn incremental(profile: &Path, name: &str, age: Duration, kb: usize) {
+        let session = profile.join("incremental").join(name).join("s-abc");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("dep-graph.bin"), vec![1u8; kb * 1024]).unwrap();
+        for path in [session.join("dep-graph.bin"), session.clone(), profile.join("incremental").join(name)] {
+            set_age(&path, age);
+        }
+    }
+
+    fn build_dir(path: &Path) {
+        std::fs::create_dir_all(path.join("debug")).unwrap();
+        std::fs::write(path.join("CACHEDIR.TAG"), CARGO_TAG).unwrap();
+        std::fs::write(path.join("debug/.cargo-build-lock"), "").unwrap();
+    }
+
+    fn register(data: &Path, workspace: &Path, build: &Path, target: &Path) {
+        let mut registry = std::fs::File::options().create(true).append(true).open(data.join("build-dirs")).unwrap();
+        writeln!(registry, "{}\t{}\t{}", workspace.display(), build.display(), target.display()).unwrap();
+    }
+
+    #[allow(clippy::disallowed_methods, reason="test sincrono su un processo reale: non gira sull'executor di gpui")]
+    fn disk_kb(path: &Path) -> u64 {
+        let out = Command::new("du").arg("-sk").arg(path).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap().parse().unwrap()
+    }
+
+    /// Gli script installati, il cargo finto e il workspace `acme_app` registrato con la sua
+    /// cartella di build (diversa da quella dei binari finali).
+    struct CleanFixture {
+        _dir: tempfile::TempDir,
+        data: PathBuf,
+        cargo: PathBuf,
+        target: PathBuf,
+        app: PathBuf,
+        build: PathBuf,
+        profile: PathBuf,
+    }
+
+    impl CleanFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            write_hook_files(dir.path()).unwrap();
+            let data = dir.path().canonicalize().unwrap();
+            let cargo = fake_cargo(&data);
+            let (app, build, target) = (data.join("acme_app"), data.join("build/ab/cd"), data.join("target"));
+            workspace(&app, &build, &target, &["acme-app"]);
+            build_dir(&build);
+            register(&data, &app, &build, &target);
+            let profile = build.join("debug");
+            Self { _dir: dir, data, cargo, target, app, build, profile }
+        }
+
+        /// Un altro workspace registrato, con la sua cartella di build pronta.
+        fn add(&self, name: &str, build: &str) -> (PathBuf, PathBuf) {
+            let (root, build) = (self.data.join(name), self.data.join(build));
+            let package = name.replace('_', "-");
+            workspace(&root, &build, &self.target, &[package.as_str()]);
+            build_dir(&build);
+            register(&self.data, &root, &build, &self.target);
+            (root, build)
+        }
+
+        #[allow(clippy::disallowed_methods, reason="test sincrono su un processo reale: non gira sull'executor di gpui")]
+        fn clean(&self, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+            let mut cmd = Command::new("perl");
+            cmd.arg(self.data.join("bin").join(BUILD_CLEAN_SCRIPT)).args(args).arg(&self.data);
+            cmd.env_clear().env("PATH", LOCK_TEST_PATH).env("HOME", &self.data).env("SUPERZED_LOCK_CARGO", &self.cargo);
+            for (key, value) in env {
+                cmd.env(key, value);
+            }
+            let out = cmd.stdin(Stdio::null()).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            out
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.data.join("build-clean.log")).unwrap_or_default()
+        }
+
+        fn registry(&self) -> String {
+            std::fs::read_to_string(self.data.join("build-dirs")).unwrap_or_default()
+        }
+    }
+
+    fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn build_clean_cuts_superseded_variants_first() {
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        let p = &f.profile;
+        unit(p, "serde", "aaaaaaaaaaaaaaaa", "lib-serde", 12 * DAY, 200);
+        unit(p, "acme-app", "1111111111111111", "lib-acme_app", 6 * DAY, 400);
+        unit(p, "acme-app", "2222222222222222", "lib-acme_app", 5 * DAY, 400);
+        unit(p, "acme-app", "3333333333333333", "lib-acme_app", DAY, 600);
+        unit(p, "acme-app", "4444444444444444", "test-lib-acme_app", 4 * DAY, 200);
+        incremental(p, "acme_app-x1", 3 * DAY, 400);
+        incremental(p, "acme_app-x2", Duration::ZERO, 100);
+        std::fs::write(f.data.join("build-seen"), "x\ty\n").unwrap();
+
+        let out = f.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "2000")]);
+
+        assert!(!has_unit(p, "acme-app-1111111111111111") && !has_unit(p, "acme-app-2222222222222222"));
+        assert!(!p.join("deps/libacme_app-1111111111111111.rlib").exists() && !p.join("deps/acme_app-2222222222222222.d").exists());
+        assert!(!p.join("incremental/acme_app-x1").exists());
+        assert!(has_unit(p, "serde-aaaaaaaaaaaaaaaa"), "la dipendenza esterna, la piu' vecchia di tutte, resta");
+        assert!(p.join("deps/libserde-aaaaaaaaaaaaaaaa.rlib").exists());
+        assert!(has_unit(p, "acme-app-3333333333333333"), "la variante piu' recente resta");
+        assert!(has_unit(p, "acme-app-4444444444444444"), "un altro tipo di unita' non e' una variante superata");
+        assert!(p.join("incremental/acme_app-x2").exists());
+        assert!(disk_kb(&f.build) <= 1400, "sotto il 70% del tetto: {}", disk_kb(&f.build));
+        let line = f.log();
+        assert!(line.contains("\ttaglio\t") && line.contains(f.build.to_str().unwrap()) && line.contains(f.app.to_str().unwrap()), "{line}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), line, "a mano stampa cio' che scrive nel log");
+        assert!(!f.data.join("build-clean.lock").exists());
+        assert_eq!(std::fs::read_to_string(f.data.join("build-seen")).unwrap(), "");
+    }
+
+    #[test]
+    fn build_clean_falls_back_to_oldest_when_variants_are_not_enough() {
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        let p = &f.profile;
+        unit(p, "serde", "aaaaaaaaaaaaaaaa", "lib-serde", 12 * DAY, 600);
+        unit(p, "tokio", "bbbbbbbbbbbbbbbb", "lib-tokio", 8 * DAY, 600);
+        unit(p, "acme-app", "1111111111111111", "lib-acme_app", DAY, 600);
+        f.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "1500")]);
+        assert!(!has_unit(p, "serde-aaaaaaaaaaaaaaaa") && !has_unit(p, "tokio-bbbbbbbbbbbbbbbb"));
+        assert!(has_unit(p, "acme-app-1111111111111111"));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason="test sincrono su un processo reale: non gira sull'executor di gpui")]
+    fn build_clean_skips_a_folder_while_cargo_holds_its_lock() {
+        use std::io::BufRead as _;
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        let p = &f.profile;
+        unit(p, "acme-app", "1111111111111111", "lib-acme_app", 6 * DAY, 1700);
+        unit(p, "acme-app", "2222222222222222", "lib-acme_app", DAY, 300);
+        let holder_script = r#"use Fcntl qw(:flock); open(my $f, "+<", $ARGV[0]) or die; flock($f, LOCK_EX) or die; $| = 1; print "ready\n"; sleep 60"#;
+        let mut holder = Command::new("perl")
+            .args(["-e", holder_script])
+            .arg(p.join(".cargo-build-lock"))
+            .env_clear()
+            .env("PATH", LOCK_TEST_PATH)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(holder.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n");
+
+        f.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "2000")]);
+        assert!(has_unit(p, "acme-app-1111111111111111"), "con una build in corso non si cancella");
+        assert!(f.log().contains("saltata: cargo sta compilando"), "{}", f.log());
+
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        f.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "2000")]);
+        assert!(!has_unit(p, "acme-app-1111111111111111") && has_unit(p, "acme-app-2222222222222222"));
+    }
+
+    #[test]
+    fn build_clean_removes_orphan_idle_and_expired_temp() {
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        let p = &f.profile;
+        unit(p, "acme-app", "1111111111111111", "lib-acme_app", DAY, 100);
+        let (orphan_root, orphan) = f.add("gone_app", "build/or/ph");
+        unit(&orphan.join("debug"), "gone-app", "5555555555555555", "lib-gone_app", DAY, 100);
+        std::fs::remove_dir_all(&orphan_root).unwrap();
+        let (_, idle) = f.add("idle_app", "build/id/le");
+        unit(&idle.join("debug"), "idle-app", "6666666666666666", "lib-idle_app", 15 * DAY, 100);
+        let (_, recent) = f.add("recent_app", "build/re/ct");
+        unit(&recent.join("debug"), "recent-app", "7777777777777777", "lib-recent_app", 13 * DAY, 100);
+        let temp = |name: &str, age: Duration| {
+            let dir = f.build.join("superzed-temp").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("info"), "chat-aaaa1111\n1\nreview\n").unwrap();
+            set_age(&dir.join("info"), age);
+            dir
+        };
+        let (expired, live) = (temp("chat-aaa-1", 25 * HOUR), temp("chat-aaa-2", 23 * HOUR));
+
+        f.clean(&[], &[]);
+
+        assert!(!orphan.exists() && !f.registry().contains("gone_app"), "orfana: via con la sua riga");
+        assert!(!idle.exists(), "nessuna build da 15 giorni");
+        assert!(has_unit(&recent.join("debug"), "recent-app-7777777777777777"), "a 13 giorni resta");
+        assert!(!expired.exists() && live.exists());
+        assert!(has_unit(p, "acme-app-1111111111111111"));
+        let log = f.log();
+        assert!(log.contains("\torfana\t") && log.contains("\tferma\t") && log.contains("\ttemporanea\t"), "{log}");
+
+        // il workspace ora compila altrove: la cartella vecchia e' un'orfana, la riga segue
+        let moved = f.data.join("build/ne/ww");
+        workspace(&f.app, &moved, &f.target, &["acme-app"]);
+        f.clean(&[], &[]);
+        assert!(!f.build.exists());
+        assert!(f.registry().contains(&format!("{}\t{}\t", f.app.display(), moved.display())), "{}", f.registry());
+        assert!(!f.registry().contains(&format!("\t{}\t", f.build.display())));
+    }
+
+    #[test]
+    fn build_clean_follows_the_project_lock_conf() {
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        let repo = f.data.join("repo");
+        std::fs::create_dir_all(repo.join(".superzed")).unwrap();
+        git(&repo, &["init", "-q"]);
+        let (krate, build) = (repo.join("crate_x"), f.data.join("build/cf/gg"));
+        workspace(&krate, &build, &f.target, &["crate-x"]);
+        std::fs::write(f.data.join("build-dirs"), "").unwrap();
+        register(&f.data, &krate, &build, &f.target);
+        let fill = |age: Duration| {
+            build_dir(&build);
+            unit(&build.join("debug"), "crate-x", "1111111111111111", "lib-crate_x", age, 1700);
+            unit(&build.join("debug"), "crate-x", "2222222222222222", "lib-crate_x", age, 300);
+        };
+        let conf = |text: &str| std::fs::write(repo.join(".superzed/lock.conf"), text).unwrap();
+        let old_unit = || has_unit(&build.join("debug"), "crate-x-1111111111111111");
+
+        fill(20 * DAY);
+        conf("build no\n");
+        f.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "2000")]);
+        assert!(old_unit(), "`build no`: oltre il tetto e ferma, resta com'e'");
+        conf("off\n");
+        f.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "2000")]);
+        assert!(old_unit(), "`off`: fuori dalla pulizia");
+        conf("build 1 30\n");
+        f.clean(&[], &[]);
+        assert!(old_unit(), "tetto di 1 GB e 30 giorni: 2 MB fermi da 20 giorni restano");
+        fill(31 * DAY);
+        f.clean(&[], &[]);
+        assert!(!build.exists(), "ferma da 31 giorni con `build 1 30`");
+    }
+
+    #[test]
+    fn build_clean_never_touches_what_is_not_a_managed_cargo_folder() {
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        std::fs::write(f.data.join("build-dirs"), "").unwrap();
+        let old = 20 * DAY;
+        let fill = |build: &Path, package: &str| {
+            unit(&build.join("debug"), package, "1111111111111111", "lib-x", old, 1700);
+            unit(&build.join("debug"), package, "2222222222222222", "lib-x", old, 300);
+        };
+        let intact = |build: &Path, package: &str| has_unit(&build.join("debug"), &format!("{package}-1111111111111111"));
+
+        // la cartella unica, coi binari finali
+        let (single_root, single) = (f.data.join("single_app"), f.data.join("single"));
+        workspace(&single_root, &single, &single, &["single-app"]);
+        build_dir(&single);
+        fill(&single, "single-app");
+        register(&f.data, &single_root, &single, &single);
+        let expired = single.join("superzed-temp/chat-aaa-1");
+        std::fs::create_dir_all(&expired).unwrap();
+        std::fs::write(expired.join("info"), "chat-aaaa1111\n1\nx\n").unwrap();
+        set_age(&expired.join("info"), 25 * HOUR);
+        // due workspace sulla stessa cartella
+        let (_, shared) = f.add("first_app", "build/sh/ar");
+        fill(&shared, "first-app");
+        let second = f.data.join("second_app");
+        workspace(&second, &shared, &f.target, &["second-app"]);
+        register(&f.data, &second, &shared, &f.target);
+        // senza CACHEDIR.TAG, e col tag di un altro programma
+        let (_, untagged) = f.add("untagged_app", "build/no/tag");
+        fill(&untagged, "untagged-app");
+        std::fs::remove_file(untagged.join("CACHEDIR.TAG")).unwrap();
+        let (_, foreign) = f.add("foreign_app", "build/fo/tag");
+        fill(&foreign, "foreign-app");
+        std::fs::write(foreign.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n# made by acme-tool\n").unwrap();
+        // una cartella di cargo con dentro qualcosa che cargo non ci mette
+        let (_, extra) = f.add("extra_app", "build/ex/tra");
+        fill(&extra, "extra-app");
+        std::fs::write(extra.join("notes.bak"), "keep").unwrap();
+        // registro rovinato: righe orfane che puntano a un repo, a un progetto, alla radice
+        let home = f.data.join("checkout");
+        std::fs::create_dir_all(home.join(".git")).unwrap();
+        std::fs::write(home.join("CACHEDIR.TAG"), CARGO_TAG).unwrap();
+        std::fs::write(home.join("file"), "keep").unwrap();
+        register(&f.data, &f.data.join("gone1"), &home, &f.target);
+        let project = f.data.join("project");
+        std::fs::create_dir_all(project.join("debug")).unwrap();
+        std::fs::write(project.join("CACHEDIR.TAG"), CARGO_TAG).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "x").unwrap();
+        register(&f.data, &f.data.join("gone2"), &project, &f.target);
+        register(&f.data, &f.data.join("gone3"), Path::new("/"), &f.target);
+        register(&f.data, &f.data.join("gone4"), Path::new("relative/path"), &f.target);
+        let mut registry = std::fs::File::options().append(true).open(f.data.join("build-dirs")).unwrap();
+        writeln!(registry, "only\ttwo").unwrap();
+
+        f.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "1000")]);
+
+        assert!(intact(&single, "single-app") && !expired.exists(), "cartella unica: solo la temporanea scaduta");
+        assert!(intact(&shared, "first-app"), "condivisa da due workspace");
+        assert!(intact(&untagged, "untagged-app") && intact(&foreign, "foreign-app"));
+        assert!(intact(&extra, "extra-app") && extra.join("notes.bak").exists(), "contiene altro: non e' roba solo di cargo");
+        assert!(home.join("file").exists() && project.join("Cargo.toml").exists());
+        let log = f.log();
+        assert!(log.contains(&format!("saltata: non è una cartella di build di cargo: non ha il CACHEDIR.TAG di cargo\t{}", untagged.display())), "{log}");
+        assert!(log.contains("contiene altro (notes.bak)"), "{log}");
+        assert!(f.registry().contains("only\ttwo\n") && f.registry().contains("relative/path"), "le righe che non capisce restano");
+    }
+
+    #[test]
+    fn build_clean_runs_one_at_a_time_and_survives_missing_pieces() {
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        let p = &f.profile;
+        unit(p, "acme-app", "1111111111111111", "lib-acme_app", 6 * DAY, 1700);
+        unit(p, "acme-app", "2222222222222222", "lib-acme_app", DAY, 300);
+        let cap = [("SUPERZED_BUILD_CAP_KB", "2000")];
+        let mutex = f.data.join("build-clean.lock");
+
+        // un'altra pulizia in corso: questa esce senza fare niente e non le toglie il mutex
+        std::fs::create_dir(&mutex).unwrap();
+        f.clean(&[], &cap);
+        assert!(has_unit(p, "acme-app-1111111111111111") && mutex.exists());
+        std::fs::remove_dir(&mutex).unwrap();
+
+        // senza cargo: niente cancellato, registro com'era
+        let before = f.registry();
+        f.clean(&[], &[("SUPERZED_BUILD_CAP_KB", "2000"), ("SUPERZED_LOCK_CARGO", "/nonexistent/cargo")]);
+        assert!(has_unit(p, "acme-app-1111111111111111") && !mutex.exists());
+        assert_eq!(f.registry(), before);
+
+        // disco smontato: la cartella manca ma il workspace c'e', la riga resta
+        let unmounted = f.data.join("unmounted_app");
+        workspace(&unmounted, &f.data.join("missing/aa/bb"), &f.target, &["unmounted-app"]);
+        register(&f.data, &unmounted, &f.data.join("missing/aa/bb"), &f.target);
+        register(&f.data, &f.data.join("gone_app"), &f.data.join("missing/cc/dd"), &f.target);
+        std::fs::write(f.data.join("build-seen"), "x\ty\n").unwrap();
+
+        // un mutex lasciato da una pulizia uccisa scade dopo un'ora; --stacca ritorna subito
+        std::fs::create_dir(&mutex).unwrap();
+        set_age(&mutex, Duration::from_secs(61 * 60));
+        let start = Instant::now();
+        f.clean(&["--stacca"], &cap);
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        wait_until("la pulizia staccata taglia e finisce", || !has_unit(p, "acme-app-1111111111111111") && !mutex.exists());
+        assert!(has_unit(p, "acme-app-2222222222222222"));
+        wait_until("a fine corsa svuota build-seen", || std::fs::read_to_string(f.data.join("build-seen")).is_ok_and(|seen| seen.is_empty()));
+        assert!(f.registry().contains("unmounted_app") && !f.registry().contains("gone_app"), "{}", f.registry());
+    }
+
+    #[test]
+    fn write_hook_files_installs_the_build_cleaner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if lock_tools_missing() {
+            return;
+        }
+        let f = CleanFixture::new();
+        let p = &f.profile;
+        let lock_script = f.data.join("bin").join(LOCK_SCRIPT);
+        let cleaner = f.data.join("bin").join(BUILD_CLEAN_SCRIPT);
+        assert_eq!(std::fs::metadata(&cleaner).unwrap().permissions().mode() & 0o111, 0o111, "eseguibile");
+        let cargo = f.cargo.to_str().unwrap();
+        let build_cmd = |sub: &str, cap: &str| {
+            let out = lock_in(&f.app, &lock_script, &["build", sub], &[("SUPERZED_LOCK_CARGO", cargo), ("SUPERZED_BUILD_CAP_KB", cap)]);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let single = f.data.join("single");
+        workspace(&f.data.join("single_app"), &single, &single, &["single-app"]);
+        build_dir(&single);
+        register(&f.data, &f.data.join("single_app"), &single, &single);
+        let temp = f.build.join("superzed-temp/chat-bbb-1");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(temp.join("info"), "chat-bbbb2222\n1\nreview build\n").unwrap();
+        unit(p, "acme-app", "1111111111111111", "lib-acme_app", 6 * DAY, 1700);
+        unit(p, "acme-app", "2222222222222222", "lib-acme_app", DAY, 400);
+
+        let list = build_cmd("elenco", "2000");
+        let lines: Vec<_> = list.lines().collect();
+        assert_eq!(lines[0], f.app.to_str().unwrap(), "{list}");
+        assert!(lines[1].contains(f.build.to_str().unwrap()) && lines[1].contains(" MB") && lines[1].ends_with("  gestita"), "{list}");
+        assert!(lines[1].contains("ultima build 1 giorni fa"), "{list}");
+        assert!(lines[2].contains("superzed-temp/chat-bbb-1") && lines[2].contains("chat chat-bbb") && lines[2].ends_with("review build"), "{list}");
+        assert!(list.contains("non gestita (cartella unica, coi binari finali)"), "{list}");
+
+        let cleaned = build_cmd("pulisci", "2000");
+        assert!(cleaned.contains("\ttaglio\t") && !has_unit(p, "acme-app-1111111111111111"), "{cleaned}");
+        assert!(has_unit(p, "acme-app-2222222222222222"));
+
+        // a fine chat la pulizia parte staccata dall'hook
+        unit(p, "acme-app", "3333333333333333", "lib-acme_app", Duration::ZERO, 100);
+        let end = serde_json::json!({"session_id": "chat-a", "cwd": f.app});
+        let start = Instant::now();
+        let out = lock_run(&lock_script, &["hook-session-end"], &[("SUPERZED_LOCK_CARGO", cargo), ("SUPERZED_BUILD_CAP_KB", "400")], &end.to_string());
+        assert!(out.status.success() && start.elapsed() < Duration::from_secs(2));
+        wait_until("la pulizia di fine chat", || !has_unit(p, "acme-app-2222222222222222"));
+        assert!(has_unit(p, "acme-app-3333333333333333"));
+
+        std::fs::write(f.data.join("build-dirs"), "").unwrap();
+        assert_eq!(build_cmd("elenco", "2000"), "Nessuna cartella di build registrata.\n");
     }
 
     #[test]
