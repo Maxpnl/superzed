@@ -579,6 +579,50 @@ mod tests {
         serde_json::json!({"session_id": sid, "cwd": cwd, "tool_input": {"command": cmd}})
     }
 
+    /// Un comando a mano (`superzed-lock build ...`) lanciato da `cwd`.
+    #[allow(clippy::disallowed_methods, reason="test sincrono su un processo reale: non gira sull'executor di gpui")]
+    fn lock_in(cwd: &Path, script: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg(script).args(args).current_dir(cwd);
+        cmd.env_clear().env("PATH", LOCK_TEST_PATH).env("HOME", script.parent().unwrap());
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        cmd.stdin(Stdio::null()).output().unwrap()
+    }
+
+    // Risponde come cargo a `locate-project` e `metadata`, leggendo `fake-metadata.json` accanto al
+    // `Cargo.toml` trovato risalendo dalla cartella corrente; ogni chiamata lascia una riga nel log.
+    const FAKE_CARGO: &str = r#"#!/bin/bash
+[ -n "${FAKE_CARGO_LOG-}" ] && echo "$*" >> "$FAKE_CARGO_LOG"
+dir="$PWD"
+while [ "$dir" != "/" ] && [ ! -f "$dir/Cargo.toml" ]; do dir="$(dirname "$dir")"; done
+[ -f "$dir/Cargo.toml" ] || { echo "error: could not find Cargo.toml" >&2; exit 101; }
+case "$1" in
+  locate-project) echo "$dir/Cargo.toml" ;;
+  metadata) cat "$dir/fake-metadata.json" ;;
+  *) exit 1 ;;
+esac
+"#;
+
+    fn fake_cargo(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let cargo = dir.join("fake-cargo");
+        std::fs::write(&cargo, FAKE_CARGO).unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        cargo
+    }
+
+    fn workspace(root: &Path, build: &Path, target: &Path, packages: &[&str]) {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let packages: Vec<_> = packages.iter().map(|name| serde_json::json!({"name": name})).collect();
+        let metadata = serde_json::json!({
+            "workspace_root": root, "build_directory": build, "target_directory": target, "packages": packages,
+        });
+        std::fs::write(root.join("fake-metadata.json"), metadata.to_string()).unwrap();
+    }
+
     #[test]
     fn lock_script_keeps_chats_apart() {
         if lock_tools_missing() {
@@ -677,6 +721,167 @@ mod tests {
         std::fs::create_dir_all(repo.join(".superzed")).unwrap();
         std::fs::write(repo.join(".superzed/lock.conf"), "off\n").unwrap();
         assert!(!denied(&pre("chat-a", "git worktree add ../x")), "`off` spegne anche il divieto sul comando git");
+    }
+
+    #[test]
+    fn lock_script_registers_build_dirs() {
+        if lock_tools_missing() {
+            return;
+        }
+        let (dir, script, repo) = lock_repo();
+        let data = dir.path().canonicalize().unwrap();
+        let cargo = fake_cargo(&data);
+        let cargo_log = data.join("cargo.log");
+        let app = data.join("acme_app");
+        let (build, target) = (data.join("build/ab/cd"), data.join("target"));
+        workspace(&app, &build, &target, &["acme-app"]);
+        let env = [("SUPERZED_LOCK_CARGO", cargo.to_str().unwrap()), ("FAKE_CARGO_LOG", cargo_log.to_str().unwrap())];
+        let hook = |sub: &str, cwd: &Path, env: &[(&str, &str)]| {
+            let out = lock_run(&script, &[sub], env, &bash_input(cwd, "chat-a", "ls").to_string());
+            assert!(out.status.success() && out.stdout.is_empty(), "{sub}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let registry = || std::fs::read_to_string(data.join("build-dirs")).unwrap_or_default();
+        let cargo_calls = || std::fs::read_to_string(&cargo_log).unwrap_or_default().lines().count();
+
+        hook("hook-session-start", &app, &env);
+        assert_eq!(registry(), format!("{}\t{}\t{}\n", app.display(), build.display(), target.display()));
+        hook("hook-bash-post", &app.join("src"), &env);
+        assert_eq!(registry().lines().count(), 1, "un workspace, una riga");
+        let calls = cargo_calls();
+        hook("hook-bash-post", &app.join("src"), &env);
+        hook("hook-session-start", &app, &env);
+        assert_eq!(cargo_calls(), calls, "per una cartella gia' vista cargo non riparte");
+
+        let plain = data.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        hook("hook-bash-post", &plain, &env);
+        let calls = cargo_calls();
+        hook("hook-bash-post", &plain, &env);
+        assert_eq!((registry().lines().count(), cargo_calls()), (1, calls), "fuori da un workspace: niente riga, una sola domanda");
+
+        let other = data.join("other_app");
+        workspace(&other, &data.join("build/ef/gh"), &target, &["other-app"]);
+        hook("hook-bash-post", &other, &[("SUPERZED_LOCK_CARGO", "/nonexistent/cargo")]);
+        assert_eq!(registry().lines().count(), 1, "senza cargo non si registra e non si ferma niente");
+        hook("hook-bash-post", &other, &env);
+        assert_eq!(registry().lines().count(), 2, "tornato cargo, il workspace si registra");
+
+        workspace(&repo.join("crate_x"), &data.join("build/ij/kl"), &target, &["crate-x"]);
+        std::fs::create_dir_all(repo.join(".superzed")).unwrap();
+        std::fs::write(repo.join(".superzed/lock.conf"), "off\n").unwrap();
+        hook("hook-bash-post", &repo.join("crate_x"), &env);
+        hook("hook-session-start", &repo.join("crate_x"), &env);
+        assert_eq!(registry().lines().count(), 2, "un repo con `off` resta fuori dal registro");
+    }
+
+    #[test]
+    fn lock_script_guards_build_dirs() {
+        if lock_tools_missing() {
+            return;
+        }
+        let (dir, script, repo) = lock_repo();
+        let pre = |cwd: &Path, cmd: &str| lock(&script, "hook-bash-pre", &bash_input(cwd, "chat-a", cmd));
+        for cmd in [
+            "CARGO_TARGET_DIR=/tmp/x cargo build",
+            "export CARGO_TARGET_DIR=/tmp/x",
+            "env CARGO_BUILD_BUILD_DIR=/tmp/x cargo test",
+            "cargo build --target-dir /tmp/x",
+            "cargo test --target-dir=/tmp/x",
+            "cargo build --config build.target-dir=/tmp/x",
+            "cargo build --config=build.build-dir=/tmp/x",
+            "cd src && CARGO_BUILD_TARGET_DIR=../x cargo check",
+        ] {
+            let out = pre(&repo, cmd);
+            assert!(denied(&out) && out.contains("Le build vanno nella cartella del progetto"), "{cmd}: {out}");
+            assert!(out.contains("superzed-lock build temp"), "il messaggio dice come fare: {out}");
+        }
+        let out = pre(&repo, "CARGO_TARGET_DIR=\"/tmp/x y\" cargo build");
+        assert!(denied(&out) && out.contains("senza apici"), "{out}");
+        for cmd in [
+            "cargo build",
+            "cargo build --target x86_64-unknown-linux-gnu",
+            "CARGO_TARGET_DIR= cargo build",
+            "git commit -m 'drop CARGO_TARGET_DIR=/tmp/x'",
+            "echo \"cargo build --target-dir /tmp/x\"",
+            "rsync --target-dir /tmp/x a b",
+        ] {
+            assert!(!denied(&pre(&repo, cmd)), "{cmd}");
+        }
+        assert!(denied(&pre(dir.path(), "CARGO_TARGET_DIR=/tmp/x cargo build")), "vale anche fuori da un repo git");
+        std::fs::create_dir_all(repo.join(".superzed")).unwrap();
+        std::fs::write(repo.join(".superzed/lock.conf"), "off\n").unwrap();
+        assert!(!denied(&pre(&repo, "CARGO_TARGET_DIR=/tmp/x cargo build")), "`off` spegne anche questa guardia");
+    }
+
+    #[test]
+    fn lock_script_hands_out_temp_build_dirs() {
+        if lock_tools_missing() {
+            return;
+        }
+        let (dir, script, _repo) = lock_repo();
+        let data = dir.path().canonicalize().unwrap();
+        let cargo = fake_cargo(&data);
+        let app = data.join("acme_app");
+        let build = data.join("build/ab/cd");
+        workspace(&app, &build, &data.join("target"), &["acme-app"]);
+        let env = |chat: &'static str| [("SUPERZED_LOCK_CARGO", cargo.to_str().unwrap()), ("CLAUDE_CODE_SESSION_ID", chat)];
+        let text = |out: &std::process::Output| format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let pre = |sid: &str, cmd: &str| lock(&script, "hook-bash-pre", &bash_input(&app, sid, cmd));
+
+        let out = lock_in(&app, &script, &["build", "temp", "review"], &env("chat-aaaa1111"));
+        assert!(out.status.success(), "{}", text(&out));
+        let temp = build.join("superzed-temp/chat-aaa-1");
+        let t = temp.display();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("Cartella: {t}\nPrefisso: CARGO_TARGET_DIR={t} CARGO_BUILD_BUILD_DIR={t}\nA fine lavoro: superzed-lock build lascia {t}\n")
+        );
+        let info = std::fs::read_to_string(temp.join("info")).unwrap();
+        let info: Vec<_> = info.lines().collect();
+        assert_eq!((info[0], info[2]), ("chat-aaaa1111", "review"));
+        assert!(info[1].parse::<u64>().unwrap() > 1_700_000_000);
+        let tag = std::fs::read_to_string(build.join("CACHEDIR.TAG")).unwrap();
+        assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55\n") && tag.contains("cargo"), "{tag}");
+        let out = lock_in(&app, &script, &["build", "temp", "second try"], &env("chat-aaaa1111"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("superzed-temp/chat-aaa-2\n"), "{}", text(&out));
+        let second = build.join("superzed-temp/chat-aaa-2");
+
+        // col prefisso stampato il comando passa, anche da un'altra chat, e la temporanea resta viva
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(temp.join("info")).unwrap().set_modified(hour_ago).unwrap();
+        let with_prefix = format!("CARGO_TARGET_DIR={t} CARGO_BUILD_BUILD_DIR={t} cargo build");
+        assert!(!denied(&pre("chat-bbbb2222", &with_prefix)));
+        let touched = std::fs::metadata(temp.join("info")).unwrap().modified().unwrap();
+        assert!(touched > hour_ago + Duration::from_secs(1800), "l'uso aggiorna info");
+        assert!(denied(&pre("chat-aaaa1111", &format!("CARGO_TARGET_DIR={t}/deeper cargo build"))), "solo la temporanea, non cio' che contiene");
+
+        let out = lock_in(&app, &script, &["build", "lascia", temp.to_str().unwrap()], &env("chat-bbbb2222"));
+        assert!(out.status.code() == Some(1) && temp.exists(), "non e' sua: {}", text(&out));
+        let out = lock_in(&app, &script, &["build", "lascia", temp.to_str().unwrap()], &env("chat-aaaa1111"));
+        assert!(out.status.success() && !temp.exists(), "{}", text(&out));
+        assert!(denied(&pre("chat-aaaa1111", &with_prefix)), "lasciata: il percorso non vale piu'");
+        let out = lock_in(&app, &script, &["build", "lascia", second.to_str().unwrap(), "--forza"], &env("chat-bbbb2222"));
+        assert!(out.status.success() && !second.exists(), "{}", text(&out));
+        let out = lock_in(&app, &script, &["build", "lascia", app.to_str().unwrap()], &env("chat-aaaa1111"));
+        assert!(out.status.code() == Some(1) && app.join("Cargo.toml").exists(), "non e' una temporanea: {}", text(&out));
+
+        // a fine chat spariscono le temporanee della chat, non quelle delle altre
+        lock_in(&app, &script, &["build", "temp", "mine"], &env("chat-aaaa1111"));
+        lock_in(&app, &script, &["build", "temp", "theirs"], &env("chat-bbbb2222"));
+        let (mine, theirs) = (build.join("superzed-temp/chat-aaa-1"), build.join("superzed-temp/chat-bbb-1"));
+        assert!(mine.exists() && theirs.exists());
+        let end = serde_json::json!({"session_id": "chat-aaaa1111", "cwd": app});
+        lock_run(&script, &["hook-session-end"], &[("SUPERZED_LOCK_CARGO", "/nonexistent/cargo")], &end.to_string());
+        assert!(!mine.exists() && theirs.exists());
+
+        let out = lock_in(&app, &script, &["build", "temp", "x"], &[("SUPERZED_LOCK_CARGO", cargo.to_str().unwrap())]);
+        assert_eq!(out.status.code(), Some(2), "senza id della chat: {}", text(&out));
+        let out = lock_in(&data, &script, &["build", "temp", "x"], &env("chat-aaaa1111"));
+        assert_eq!(out.status.code(), Some(1), "fuori da un workspace: {}", text(&out));
+        let spaced = data.join("spaced_app");
+        workspace(&spaced, &data.join("build dir/x"), &data.join("target"), &["spaced-app"]);
+        let out = lock_in(&spaced, &script, &["build", "temp", "x"], &env("chat-aaaa1111"));
+        assert!(out.status.code() == Some(1) && text(&out).contains("spazi"), "{}", text(&out));
     }
 
     #[test]

@@ -12,11 +12,17 @@
 # Niente worktree nuovi: `git worktree add` e i worktree di Claude Code vengono fermati;
 # quelli che esistono già continuano a funzionare.
 #
+# Le build vanno nella cartella del progetto (quella che dice cargo): un CARGO_TARGET_DIR o un
+# --target-dir inventato viene fermato. Chi ha bisogno di una cartella separata la chiede con
+# `build temp`: nasce dentro la cartella del progetto, col nome della chat e il motivo.
+#
 # Uso a mano:
 #   superzed-lock elenco
 #   superzed-lock prendi <risorsa> "<cosa sto facendo>"
 #   superzed-lock lascia <risorsa> [--forza]
 #   superzed-lock lascia-tutti
+#   superzed-lock build temp "<perché>"
+#   superzed-lock build lascia <percorso> [--forza]
 #
 # Configurazione del progetto, opzionale: <radice>/.superzed/lock.conf
 #   off                                  niente lock in questo repo
@@ -25,6 +31,8 @@
 #   run <risorsa> <coda|no> <regex ERE>  lancio da serializzare (sostituisce il default);
 #                                        la regex vede un comando alla volta, senza il
 #                                        testo tra apici: ancorala con ^
+#   build <GB> [giorni] | build no       tetto e giorni di fermo delle cartelle di build di
+#                                        questo repo, o fuori dalla pulizia
 #
 # I sottocomandi hook-* li chiama il settings.json di superzed (JSON su stdin).
 # Una guardia rotta non deve fermare il lavoro: senza jq o perl, o fuori da git, esce 0.
@@ -37,6 +45,12 @@ ME="${SUPERZED_LOCK_OWNER:-${CLAUDE_CODE_SESSION_ID:-}}"
 DEFAULT_RUN_RE='^(cargo([[:space:]]+\+[^[:space:]]+)?[[:space:]]+(test|build|check|clippy|nextest|bench)|(npm|pnpm|yarn|bun)[[:space:]]+(run[[:space:]]+)?(test|build|typecheck)|(npx|pnpm[[:space:]]+exec|yarn[[:space:]]+exec)[[:space:]]+(--no-install[[:space:]]+)?(vitest|jest|playwright|tsc)|pytest|python3?[[:space:]]+-m[[:space:]]+pytest|go[[:space:]]+(test|build)|swift[[:space:]]+(build|test)|xcodebuild|(\./)?gradlew)([[:space:]]|$)'
 
 COMMON="" LOCKS="" MAIN_ROOT="" MAIN_BRANCH="" OFF=0 OWN_LOCK=0
+CARGO_BIN="${SUPERZED_LOCK_CARGO:-cargo}"
+# registro delle cartelle di build e cartelle già guardate, accanto a bin/ (comuni a tutte le chat)
+DATA="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd -P)"
+REG="$DATA/build-dirs"
+SEEN="$DATA/build-seen"
+WS_ROOT="" WS_BUILD="" WS_TARGET="" TEMP_DIR=""
 FREE=() RUN_RES=() RUN_MODE=() RUN_RE=()
 
 # real_dir <cartella>: percorso reale (symlink risolti) anche se la cartella non esiste ancora
@@ -199,6 +213,133 @@ is_free() { # is_free <percorso relativo alla radice>
     case "$1" in $g) return 0 ;; esac
   done
   return 1
+}
+
+# ws_row <workspace_root>: WS_* dalla sua riga del registro; 1 se non c'è
+ws_row() {
+  local ws b t
+  WS_ROOT="" WS_BUILD="" WS_TARGET=""
+  [ -f "$REG" ] || return 1
+  while IFS=$'\t' read -r ws b t; do
+    if [ "$ws" = "$1" ] && [ -n "$b" ] && [ -n "$t" ]; then WS_ROOT="$ws" WS_BUILD="$b" WS_TARGET="$t"; return 0; fi
+  done < "$REG"
+  return 1
+}
+
+# seen_ws <cartella>: 0 se la cartella è già stata guardata, e stampa il suo workspace (vuoto se
+# non è in un workspace cargo)
+seen_ws() {
+  local d ws
+  [ -f "$SEEN" ] || return 1
+  while IFS=$'\t' read -r d ws; do
+    if [ "$d" = "$1" ]; then printf '%s' "$ws"; return 0; fi
+  done < "$SEEN"
+  return 1
+}
+
+# RUSTUP_AUTO_INSTALL=0: un hook non deve far scaricare una toolchain
+cargo_in() { (cd "$1" 2>/dev/null && RUSTUP_AUTO_INSTALL=0 "$CARGO_BIN" "${@:2}" 2>/dev/null); }
+
+# register_workspace <cartella>: 0 e WS_ROOT/WS_BUILD/WS_TARGET se la cartella sta in un workspace
+# cargo, che entra nel registro. Per una cartella già vista non lancia cargo.
+register_workspace() {
+  local dir="$1" ws manifest meta b t
+  WS_ROOT="" WS_BUILD="" WS_TARGET=""
+  [ -n "$DATA" ] && [ -d "$dir" ] || return 1
+  if ws="$(seen_ws "$dir")"; then
+    [ -n "$ws" ] && ws_row "$ws"
+    return
+  fi
+  # senza cargo non si segna niente: quando torna, la cartella si riguarda
+  command -v "$CARGO_BIN" >/dev/null 2>&1 || return 1
+  manifest="$(cargo_in "$dir" locate-project --workspace --message-format plain)" || manifest=""
+  ws="${manifest%/Cargo.toml}"
+  if [ -n "$manifest" ] && [ "$ws" != "$manifest" ] && ! ws_row "$ws"; then
+    meta="$(cargo_in "$ws" metadata --format-version 1 --no-deps --offline)" || meta=""
+    b="$(printf '%s' "$meta" | jq -r '.build_directory // .target_directory // ""' 2>/dev/null)"
+    t="$(printf '%s' "$meta" | jq -r '.target_directory // ""' 2>/dev/null)"
+    case "$b$t" in *$'\t'*|*$'\n'*) b="" ;; esac
+    case "$b" in /*) ;; *) b="" ;; esac
+    case "$t" in /*) ;; *) b="" ;; esac
+    [ -n "$b" ] && printf '%s\t%s\t%s\n' "$ws" "$b" "$t" >> "$REG"
+  fi
+  if ws_row "$ws"; then printf '%s\t%s\n' "$dir" "$ws" >> "$SEEN"; return 0; fi
+  printf '%s\t\n' "$dir" >> "$SEEN"
+  return 1
+}
+
+# is_temp <percorso> <cartella del comando>: è una cartella temporanea registrata, cioè
+# <cartella di build del registro>/superzed-temp/<nome> con il suo info? Imposta TEMP_DIR.
+is_temp() {
+  local p="$1" parent b ws rb t
+  TEMP_DIR=""
+  case "$p" in /*) ;; *) p="$2/$p" ;; esac
+  p="$(real_dir "$p")"
+  [ -f "$p/info" ] || return 1
+  parent="$(dirname "$p")"
+  [ "$(basename "$parent")" = superzed-temp ] || return 1
+  b="$(dirname "$parent")"
+  [ -f "$REG" ] || return 1
+  while IFS=$'\t' read -r ws rb t; do
+    if [ -n "$rb" ] && [ "$(real_dir "$rb")" = "$b" ]; then TEMP_DIR="$p"; return 0; fi
+  done < "$REG"
+  return 1
+}
+
+# build_dir_values <segmento>: un valore per riga per ogni modo di spostare la cartella di build.
+# Il segmento arriva senza il testo tra apici: un valore tra apici si vede come "" o \x27\x27.
+build_dir_values() {
+  local T=() i=0 n w next cargo=0
+  read -ra T <<< "$1" || true
+  n="${#T[@]}"
+  words "$1"
+  case "${W[0]:-}" in cargo|cargo-*|cross) cargo=1 ;; esac
+  while [ "$i" -lt "$n" ]; do
+    w="${T[$i]}" next=""
+    [ "$((i + 1))" -lt "$n" ] && next="${T[$((i + 1))]}"
+    case "$w" in
+      CARGO_TARGET_DIR=*|CARGO_BUILD_TARGET_DIR=*|CARGO_BUILD_BUILD_DIR=*) echo "${w#*=}" ;;
+    esac
+    if [ "$cargo" = 1 ]; then
+      case "$w" in
+        --target-dir=*) echo "${w#--target-dir=}" ;;
+        --target-dir) echo "$next" ;;
+        --config=build.target-dir=*|--config=build.build-dir=*) echo "${w#--config=build.*-dir=}" ;;
+        --config) case "$next" in build.target-dir=*|build.build-dir=*) echo "${next#build.*-dir=}" ;; esac ;;
+      esac
+    fi
+    i=$((i + 1))
+  done
+}
+
+BUILD_DIR_MSG='Le build vanno nella cartella del progetto, non in una inventata. Se ti serve davvero una cartella separata: `superzed-lock build temp "<perché>"`, usa il prefisso che stampa e a fine lavoro `superzed-lock build lascia <percorso>`.'
+
+# guard_build_dirs <cartella del comando> <comando>: ferma una cartella di build che non è una
+# temporanea registrata; l'uso di una temporanea la tiene viva
+guard_build_dirs() {
+  local seg value
+  while IFS= read -r seg; do
+    while IFS= read -r value; do
+      [ -n "$value" ] || continue
+      case "$value" in
+        \"*|\'*) deny "$BUILD_DIR_MSG Scrivi il percorso senza apici." ;;
+      esac
+      if is_temp "$value" "$1"; then touch "$TEMP_DIR/info"; else deny "$BUILD_DIR_MSG"; fi
+    done <<< "$(build_dir_values "$seg")"
+  done <<< "$(segments "$2")"
+}
+
+# drop_temps_of <chat>: toglie le temporanee della chat da ogni cartella del registro
+drop_temps_of() {
+  local ws b t d
+  [ -f "$REG" ] || return 0
+  while IFS=$'\t' read -r ws b t; do
+    [ -n "$b" ] && [ -d "$b/superzed-temp" ] || continue
+    for d in "$b"/superzed-temp/*/; do
+      [ -f "${d}info" ] || continue
+      [ "$(sed -n 1p "${d}info")" = "$1" ] && rm -rf "${d%/}"
+    done
+  done < "$REG"
 }
 
 hook_edit() {
@@ -379,6 +520,8 @@ hook_bash_pre() {
   repo_of "$cwd" && in_repo=1
   [ "$OFF" = 1 ] && exit 0
 
+  guard_build_dirs "$cwd" "$cmd"
+
   # 0. Niente worktree nuovi, da qualunque cartella.
   while IFS= read -r seg; do
     words "$seg"
@@ -426,14 +569,18 @@ hook_bash_pre() {
 # a comando finito (anche fallito) si lasciano solo i lanci che QUESTO comando ha preso:
 # un git status in parallelo non libera la coda di un cargo test ancora in corso
 hook_bash_post() {
-  local input sid cmd cwd i
+  local input sid cmd cwd i in_repo
   input="$(cat)"
   sid="$(printf '%s' "$input" | jq -r '.session_id // ""')"
   cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // ""')"
   cwd="$(printf '%s' "$input" | jq -r '.cwd // ""')"
   [ -n "$sid" ] && [ -n "$cmd" ] || exit 0
-  repo_of "$(effective_cwd "${cwd:-$PWD}" "$cmd")" || exit 0
-  [ "$OWN_LOCK" = 1 ] && exit 0
+  cwd="$(effective_cwd "${cwd:-$PWD}" "$cmd")"
+  in_repo=0
+  repo_of "$cwd" && in_repo=1
+  [ "$OFF" = 1 ] && exit 0
+  register_workspace "$cwd" || true
+  [ "$in_repo" = 1 ] && [ "$OWN_LOCK" = 0 ] || exit 0
   for i in $(run_matches "$cmd"); do
     release "${RUN_RES[$i]}" "$sid" || true
   done
@@ -441,11 +588,15 @@ hook_bash_post() {
 }
 
 hook_session_start() {
-  local input cwd branch
+  local input cwd branch in_repo
   input="$(cat)"
   cwd="$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)"
-  repo_of "${cwd:-$PWD}" || exit 0
-  [ "$OWN_LOCK" = 1 ] && exit 0
+  cwd="$(real_dir "${cwd:-$PWD}")"
+  in_repo=0
+  repo_of "$cwd" && in_repo=1
+  [ "$OFF" = 1 ] && exit 0
+  register_workspace "$cwd" || true
+  [ "$in_repo" = 1 ] && [ "$OWN_LOCK" = 0 ] || exit 0
   [ -n "$MAIN_BRANCH" ] || exit 0
   branch="$(git -C "$MAIN_ROOT" branch --show-current 2>/dev/null)"
   if [ "$branch" != "$MAIN_BRANCH" ]; then
@@ -460,6 +611,7 @@ hook_session_end() {
   sid="$(printf '%s' "$input" | jq -r '.session_id // ""' 2>/dev/null)"
   cwd="$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)"
   [ -n "$sid" ] || exit 0
+  drop_temps_of "$sid"
   repo_of "${cwd:-$PWD}" || exit 0
   [ "$OWN_LOCK" = 1 ] && exit 0
   release_all "$sid"
@@ -478,6 +630,55 @@ hook_worktree_create() {
 
 need_me() { [ -n "$ME" ] || { echo "superzed-lock: manca l'id della chat (CLAUDE_CODE_SESSION_ID o SUPERZED_LOCK_OWNER)" >&2; exit 2; }; }
 
+build_temp() {
+  local why="${1:-}" base n=1 d
+  need_me
+  [ -n "$why" ] || { echo "uso: superzed-lock build temp \"<perché>\"" >&2; exit 2; }
+  register_workspace "$(real_dir "$PWD")" || { echo "superzed-lock: $PWD non è un workspace cargo" >&2; exit 1; }
+  case "$WS_BUILD" in
+    *[[:space:]]*) echo "superzed-lock: la cartella di build ha spazi nel percorso ($WS_BUILD): una temporanea lì non si può scrivere in un comando" >&2; exit 1 ;;
+  esac
+  # cargo scrive CACHEDIR.TAG solo quando crea lui la cartella: se la creiamo noi prima della
+  # prima build, senza il tag la pulizia non la riconoscerebbe mai come cartella di cargo
+  if [ ! -d "$WS_BUILD" ]; then
+    mkdir -p "$WS_BUILD" || exit 1
+    printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by superzed-lock for cargo.\n# For information about cache directory tags see https://bford.info/cachedir/\n' > "$WS_BUILD/CACHEDIR.TAG"
+  fi
+  base="$WS_BUILD/superzed-temp"
+  mkdir -p "$base" || exit 1
+  while ! mkdir "$base/$(short "$ME")-$n" 2>/dev/null; do
+    n=$((n + 1))
+    [ "$n" -le 99 ] || { echo "superzed-lock: troppe cartelle temporanee in $base" >&2; exit 1; }
+  done
+  d="$base/$(short "$ME")-$n"
+  printf '%s\n%s\n%s\n' "$ME" "$(date +%s)" "$why" > "$d/info"
+  echo "Cartella: $d"
+  echo "Prefisso: CARGO_TARGET_DIR=$d CARGO_BUILD_BUILD_DIR=$d"
+  echo "A fine lavoro: superzed-lock build lascia $d"
+}
+
+build_leave() {
+  local owner
+  need_me
+  [ -n "${1:-}" ] || { echo "uso: superzed-lock build lascia <percorso> [--forza]" >&2; exit 2; }
+  is_temp "$1" "$PWD" || { echo "superzed-lock: $1 non è una cartella temporanea registrata" >&2; exit 1; }
+  owner="$(sed -n 1p "$TEMP_DIR/info")"
+  if [ "$owner" != "$ME" ] && [ "${2:-}" != "--forza" ]; then
+    echo "Non è tua: è della chat $(short "$owner") ($(sed -n 3p "$TEMP_DIR/info")). Se quella chat è chiusa: superzed-lock build lascia $1 --forza" >&2
+    exit 1
+  fi
+  rm -rf "$TEMP_DIR"
+  echo "Lasciata: $TEMP_DIR"
+}
+
+build_cmd() {
+  case "${1:-}" in
+    temp) build_temp "${2:-}" ;;
+    lascia) build_leave "${2:-}" "${3:-}" ;;
+    *) echo "uso: superzed-lock build temp \"<perché>\" | lascia <percorso> [--forza]" >&2; exit 2 ;;
+  esac
+}
+
 case "${1:-elenco}" in
   hook-worktree-create) hook_worktree_create ;;
   hook-*)
@@ -491,7 +692,8 @@ case "${1:-elenco}" in
       hook-session-end) hook_session_end ;;
       *) cat >/dev/null 2>&1; exit 0 ;;
     esac ;;
-  -h|--help|help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) sed -n '2,/^set -u/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//' ;;
+  build) build_cmd "${@:2}" ;;
   *)
     repo_of "$PWD" && [ "$OWN_LOCK" = 0 ] || { echo "superzed-lock: non è un repo git con i lock attivi"; exit 0; }
     case "$1" in
